@@ -1,6 +1,6 @@
 {
   "name": "dual-chat-app",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Chat de escritorio con DeepSeek y Claude en una sola conversación",
   "main": "electron/main.js",
@@ -8,21 +8,32 @@
     "dev": "concurrently -k \"npm:dev:vite\" \"npm:dev:electron\"",
     "dev:vite": "vite",
     "dev:electron": "wait-on http://localhost:5173 && electron .",
+    "start": "vite build && electron . --dist",
     "build": "vite build && electron-builder",
-    "start": "electron ."
+    "build:dir": "vite build && electron-builder --dir"
   },
   "build": {
     "appId": "com.dualchat.app",
     "productName": "DualMind",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
     "files": [
       "dist/**/*",
-      "electron/**/*"
+      "electron/**/*",
+      "package.json"
     ],
     "win": {
       "target": "nsis"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
     }
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.22.0",
     "axios": "^1.15.2",
     "electron-store": "^8.2.0",
     "highlight.js": "^11.11.1",

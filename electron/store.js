@@ -1,162 +1,100 @@
-// Wrapper sobre electron-store. Centraliza el esquema de configuración
-// para no repetir nombres de claves por toda la app.
+// Configuración persistente (electron-store). Solo guarda ajustes: las
+// conversaciones viven en archivos separados (ver conversations.js).
 const Store = require('electron-store');
 
-const store = new Store({
-  defaults: {
-    deepseekApiKey: '',
-    // Modelo concreto a usar contra DeepSeek. Vacío = default ('deepseek-chat').
-    deepseekModel: '',
-    // ----- Claude -----
-    // API key de Anthropic (opcional, solo si vas a usar el modo API).
-    anthropicApiKey: '',
-    // 'auto' = API si hay key, CLI si no. 'cli' = forzar CLI. 'api' = forzar API.
-    claudeMode: 'auto',
-    // Modelo concreto a usar en modo API. Si está vacío, usa un default razonable.
-    claudeApiModel: '',
-    // ----- App -----
-    lastProjectFolder: '',
-    defaultModel: 'deepseek',
-    // Lista de conversaciones guardadas. Cada elemento:
-    //   { id, title, createdAt, updatedAt, messages: [{role, content, model?}, ...] }
-    conversations: [],
-    // ID de la conversación que se muestra al abrir la app.
-    currentConversationId: null,
-  },
-});
+const SCHEMA_VERSION = 2;
 
-// ===== Sanitizer de mensajes =====
-// Limpia mensajes corruptos al cargar una conversación para que la UI nunca
-// se rompa por datos inválidos. Devuelve { messages, stats } donde stats
-// detalla qué se reparó — útil para debugging y telemetría.
-const CURRENT_SCHEMA_VERSION = 1;
+const DEFAULTS = {
+  // ----- DeepSeek -----
+  deepseekApiKey: '',
+  deepseekModel: 'deepseek-flash',
+  // off | low | high | max
+  deepseekThinking: 'high',
 
-function sanitizeMessages(messages) {
-  if (!Array.isArray(messages)) return { messages: [], stats: { removedEmpty: 0, mergedConsecutive: 0, removedInvalidRole: 0, removedPlaceholder: 0 } };
+  // ----- Claude -----
+  // auto = API si hay key de Anthropic, Claude Code (CLI) si no.
+  claudeMode: 'auto',
+  // Ruta manual al ejecutable de Claude Code (vacío = detección automática).
+  claudeCliPath: '',
+  // Alias de modelo para el CLI ('' = el configurado en Claude Code).
+  claudeCliModel: '',
+  // ask = pedir confirmación para editar archivos y ejecutar comandos
+  // acceptEdits = aceptar ediciones, preguntar comandos
+  // bypass = sin confirmaciones (peligroso)
+  claudePermissions: 'ask',
+  anthropicApiKey: '',
+  claudeApiModel: 'claude-opus-5-5',
+  // low | medium | high | xhigh | max
+  claudeEffort: 'high',
 
-  const stats = { removedEmpty: 0, mergedConsecutive: 0, removedInvalidRole: 0, removedPlaceholder: 0 };
-  const cleaned = [];
+  // ----- App -----
+  defaultModel: 'deepseek',
+  lastProjectFolder: '',
+  currentConversationId: null,
+};
 
-  for (const msg of messages) {
-    const contentStr = typeof msg.content === 'string' ? msg.content : '';
-    const hasAttachments = Array.isArray(msg.attachments) && msg.attachments.length > 0;
-    const hasBlocks = Array.isArray(msg.blocks) && msg.blocks.some((b) => (b.text || '').trim().length > 0);
+// Validadores por clave: solo estas claves se pueden escribir desde el renderer.
+const oneOf = (...values) => (v) => values.includes(v);
+const isString = (v) => typeof v === 'string' && v.length < 4096;
+const VALIDATORS = {
+  deepseekApiKey: isString,
+  deepseekModel: (v) => isString(v) && v.trim().length > 0,
+  deepseekThinking: oneOf('off', 'low', 'high', 'max'),
+  claudeMode: oneOf('auto', 'cli', 'api'),
+  claudeCliPath: isString,
+  claudeCliModel: isString,
+  claudePermissions: oneOf('ask', 'acceptEdits', 'bypass'),
+  anthropicApiKey: isString,
+  claudeApiModel: (v) => isString(v) && v.trim().length > 0,
+  claudeEffort: oneOf('low', 'medium', 'high', 'xhigh', 'max'),
+  defaultModel: oneOf('deepseek', 'claude'),
+  lastProjectFolder: isString,
+  currentConversationId: (v) => v === null || isString(v),
+};
 
-    // Descartar mensajes sin role válido
-    if (!msg.role) {
-      stats.removedInvalidRole++;
-      continue;
-    }
+const store = new Store({ defaults: DEFAULTS });
 
-    // Descartar user vacíos (sin texto, sin attachments)
-    if (msg.role === 'user' && contentStr.trim().length === 0 && !hasAttachments) {
-      stats.removedEmpty++;
-      continue;
-    }
+// ===== Migraciones de configuración =====
+function migrate() {
+  const version = store.get('schemaVersion') || 1;
+  if (version >= SCHEMA_VERSION) return;
 
-    // Descartar assistant placeholder vacíos (streaming que nunca completó)
-    if (msg.role === 'assistant' && contentStr.trim().length === 0 && !hasBlocks) {
-      stats.removedPlaceholder++;
-      continue;
-    }
-
-    // Fusionar user consecutivos (pueden quedar por bugs de reenvío)
-    const last = cleaned[cleaned.length - 1];
-    if (last && last.role === 'user' && msg.role === 'user') {
-      const lastContent = typeof last.content === 'string' ? last.content : '';
-      last.content = (lastContent + '\n\n' + contentStr).trim();
-      if (hasAttachments) {
-        last.attachments = [...(last.attachments || []), ...msg.attachments];
-      }
-      stats.mergedConsecutive++;
-      continue;
-    }
-
-    cleaned.push({ ...msg });
+  // DeepSeek retiró deepseek-chat / deepseek-reasoner / deepseek-v4-flash:
+  // el modelo vigente de la familia Flash es `deepseek-flash`.
+  const dsModel = store.get('deepseekModel');
+  if (!dsModel || ['deepseek-chat', 'deepseek-reasoner', 'deepseek-v4-flash'].includes(dsModel)) {
+    store.set('deepseekModel', 'deepseek-flash');
   }
 
-  return { messages: cleaned, stats };
+  // Los IDs con sufijo [1m] son alias de Claude Code, no IDs válidos de la
+  // API (los modelos actuales ya tienen 1M de contexto por defecto).
+  const apiModel = String(store.get('claudeApiModel') || '').replace(/\[1m\]$/i, '').trim();
+  store.set('claudeApiModel', apiModel || DEFAULTS.claudeApiModel);
+
+  // Clave obsoleta de una versión anterior.
+  if (store.has('currentConversation')) store.delete('currentConversation');
+
+  store.set('schemaVersion', SCHEMA_VERSION);
+}
+migrate();
+
+function getAll() {
+  const result = {};
+  for (const key of Object.keys(DEFAULTS)) result[key] = store.get(key);
+  return result;
 }
 
-function totalRepairs(stats) {
-  return stats.removedEmpty + stats.mergedConsecutive + stats.removedInvalidRole + stats.removedPlaceholder;
-}
-
-// ===== Conversaciones =====
-function listConversations() {
-  return store.get('conversations') || [];
-}
-
-function getConversation(id) {
-  const conv = listConversations().find((c) => c.id === id) || null;
-  if (!conv) return null;
-
-  // Versionado de schema: si la conversación no tiene versión, le asignamos la
-  // actual. En el futuro se añadirán migraciones (if conv.schemaVersion < 2 → ...)
-  if (!conv.schemaVersion) {
-    conv.schemaVersion = CURRENT_SCHEMA_VERSION;
-  }
-
-  const original = conv.messages || [];
-  const { messages: sanitized, stats } = sanitizeMessages(original);
-
-  // Si el sanitizer reparó algo, loguear y persistir la versión limpia.
-  if (totalRepairs(stats) > 0) {
-    console.warn(
-      `[sanitizer] conversation "${id}": ${original.length} → ${sanitized.length} msgs | ` +
-      `empty=${stats.removedEmpty} placeholder=${stats.removedPlaceholder} ` +
-      `merged=${stats.mergedConsecutive} invalidRole=${stats.removedInvalidRole}`
-    );
-    conv.messages = sanitized;
-    saveConversation(conv);
-  }
-
-  return conv;
-}
-
-// Upsert con MERGE: si existe, hace shallow merge (no pisa campos no enviados).
-// Esto permite que useChat actualice {messages, title} mientras useConversations
-// actualiza {projectFolder} sin que se pisen mutuamente.
-function saveConversation(conv) {
-  const all = listConversations();
-  const idx = all.findIndex((c) => c.id === conv.id);
-  const existing = idx >= 0 ? all[idx] : { id: conv.id, createdAt: Date.now() };
-  const updated = { ...existing, ...conv, updatedAt: Date.now() };
-  if (idx >= 0) {
-    all[idx] = updated;
-  } else {
-    all.unshift(updated);
-  }
-  all.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  store.set('conversations', all);
-  return updated;
-}
-
-function deleteConversation(id) {
-  const all = listConversations().filter((c) => c.id !== id);
-  store.set('conversations', all);
-  // Si la borrada era la actual, limpiamos el cursor.
-  if (store.get('currentConversationId') === id) {
-    store.set('currentConversationId', all[0]?.id || null);
-  }
-  return store.get('currentConversationId');
+function setSetting(key, value) {
+  const validate = VALIDATORS[key];
+  if (!validate) throw new Error(`Ajuste desconocido: ${key}`);
+  if (!validate(value)) throw new Error(`Valor inválido para ${key}`);
+  store.set(key, typeof value === 'string' ? value.trim() : value);
+  return getAll();
 }
 
 module.exports = {
+  raw: store,
   get: (key) => store.get(key),
-  set: (key, value) => store.set(key, value),
-  getAll: () => ({
-    deepseekApiKey: store.get('deepseekApiKey'),
-    deepseekModel: store.get('deepseekModel'),
-    anthropicApiKey: store.get('anthropicApiKey'),
-    claudeMode: store.get('claudeMode'),
-    claudeApiModel: store.get('claudeApiModel'),
-    lastProjectFolder: store.get('lastProjectFolder'),
-    defaultModel: store.get('defaultModel'),
-    currentConversationId: store.get('currentConversationId'),
-  }),
-  listConversations,
-  getConversation,
-  saveConversation,
-  deleteConversation,
+  getAll,
+  setSetting,
 };

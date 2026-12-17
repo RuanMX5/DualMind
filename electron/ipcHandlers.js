@@ -1,223 +1,349 @@
-// Registro centralizado de handlers IPC.
-const { ipcMain, dialog, shell } = require('electron');
+// Handlers IPC: la única puerta entre la UI (renderer) y el sistema.
+const fs = require('fs');
+const fsp = require('fs/promises');
+const path = require('path');
+const { ipcMain, dialog, shell, BrowserWindow, app } = require('electron');
 const store = require('./store');
-const chatService = require('./chatService');
-const fileTools = require('./fileTools');
+const conversations = require('./conversations');
+const { sendToDeepSeek, testDeepSeek } = require('./providers/deepseek');
+const { sendToClaudeAPI, testAnthropic } = require('./providers/anthropic');
+const claudeCli = require('./providers/claudeCli');
+const { AppError, isAbort } = require('./providers/errors');
 
-// Mapa de promesas de confirmación pendientes: id -> resolve(approved:boolean)
-const pendingConfirmations = new Map();
-// Mapa de AbortControllers activos: requestId -> AbortController
+// requestId -> { controller, autoApprove }
 const activeRequests = new Map();
+// approvalId -> { resolve, requestId, webContents }
+const pendingApprovals = new Map();
 
-function registerIpcHandlers(getWindow) {
+const EXEC_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.com', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.msi', '.msp', '.scr', '.lnk', '.hta', '.cpl', '.reg', '.jar', '.psm1']);
+
+function resolveClaudeRoute(settings) {
+  if (settings.claudeMode === 'api') return 'api';
+  if (settings.claudeMode === 'cli') return 'cli';
+  return settings.anthropicApiKey ? 'api' : 'cli';
+}
+
+function validFolder(folder) {
+  if (!folder || typeof folder !== 'string') return null;
+  try {
+    return fs.statSync(folder).isDirectory() ? folder : null;
+  } catch {
+    return null;
+  }
+}
+
+function makeApprover(webContents, requestId) {
+  return (details) =>
+    new Promise((resolve) => {
+      const entry = activeRequests.get(requestId);
+      if (!entry || entry.controller.signal.aborted || webContents.isDestroyed()) return resolve(false);
+      if (entry.autoApprove) return resolve(true);
+      const id = `ap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      pendingApprovals.set(id, { resolve, requestId, webContents });
+      webContents.send('approval:request', { id, requestId, provider: entry.provider, ...details });
+    });
+}
+
+function cancelApprovals(requestId) {
+  for (const [id, entry] of pendingApprovals) {
+    if (entry.requestId !== requestId) continue;
+    pendingApprovals.delete(id);
+    entry.resolve(false);
+    if (!entry.webContents.isDestroyed()) entry.webContents.send('approval:cancel', { id });
+  }
+}
+
+// Ejecuta un turno con el proveedor elegido. Emite eventos vía onEvent.
+async function runTurn({ provider, messages, projectFolder, resume, onEvent, signal, requestApproval, tools = true, persistSession = true }) {
+  const settings = store.getAll();
+  if (provider === 'deepseek') {
+    return sendToDeepSeek({
+      apiKey: settings.deepseekApiKey,
+      model: settings.deepseekModel,
+      thinking: settings.deepseekThinking,
+      messages,
+      projectFolder,
+      onEvent,
+      signal,
+      requestApproval,
+      tools,
+    });
+  }
+  if (provider !== 'claude') throw new AppError(`Proveedor desconocido: ${provider}`);
+
+  if (resolveClaudeRoute(settings) === 'api') {
+    return sendToClaudeAPI({
+      apiKey: settings.anthropicApiKey,
+      model: settings.claudeApiModel,
+      effort: settings.claudeEffort,
+      messages,
+      projectFolder,
+      onEvent,
+      signal,
+      requestApproval,
+      tools,
+    });
+  }
+
+  const cliOpts = {
+    messages,
+    projectFolder,
+    resume,
+    model: settings.claudeCliModel,
+    permissions: settings.claudePermissions,
+    customPath: settings.claudeCliPath,
+    onEvent,
+    signal,
+    requestApproval,
+    persistSession,
+  };
+  try {
+    return await claudeCli.runClaudeCli(cliOpts);
+  } catch (err) {
+    // La sesión a reanudar ya no existe: se repite con el historial completo.
+    if (err.code === 'SESSION_NOT_FOUND' && resume) {
+      onEvent({ type: 'notice', level: 'info', text: 'La sesión anterior de Claude Code no estaba disponible; se envió el historial completo.' });
+      return claudeCli.runClaudeCli({ ...cliOpts, resume: null });
+    }
+    throw err;
+  }
+}
+
+function toMarkdown(conv) {
+  const label = { deepseek: 'DeepSeek', claude: 'Claude' };
+  const lines = [`# ${conv.title || 'Conversación'}`, ''];
+  if (conv.projectFolder) lines.push(`> Carpeta: \`${conv.projectFolder}\``, '');
+  for (const m of conv.messages || []) {
+    if (m.role === 'user') {
+      lines.push('## Usuario', '', m.content || '', '');
+      if (m.attachments?.length) lines.push(`_(${m.attachments.length} imagen(es) adjunta(s))_`, '');
+    } else {
+      lines.push(`## ${label[m.model] || 'Asistente'}${m.modelId ? ` · ${m.modelId}` : ''}`, '');
+      for (const b of m.blocks || []) {
+        if (b.type === 'text' && b.text) lines.push(b.text, '');
+        else if (b.type === 'tool_use') {
+          const target = b.input?.file_path || b.input?.relative_path || b.input?.command || '';
+          lines.push(`> 🔧 \`${b.toolName}\` ${target ? `\`${target}\`` : ''}`, '');
+        }
+      }
+      if (!m.blocks?.length && m.content) lines.push(m.content, '');
+    }
+  }
+  return lines.join('\n');
+}
+
+function registerIpcHandlers() {
   // ===== Configuración =====
   ipcMain.handle('settings:getAll', () => store.getAll());
   ipcMain.handle('settings:set', (_e, key, value) => {
-    store.set(key, value);
-    return true;
+    const all = store.setSetting(key, value);
+    if (key === 'claudeCliPath') claudeCli.resetCache();
+    return all;
+  });
+
+  // ===== Estado de proveedores =====
+  ipcMain.handle('providers:status', async () => {
+    const s = store.getAll();
+    const cli = await claudeCli.getStatus(s.claudeCliPath);
+    return {
+      deepseek: { configured: !!s.deepseekApiKey, model: s.deepseekModel },
+      claude: {
+        route: resolveClaudeRoute(s),
+        apiConfigured: !!s.anthropicApiKey,
+        cli,
+      },
+    };
+  });
+  ipcMain.handle('providers:test', async (_e, provider, key) => {
+    try {
+      if (provider === 'deepseek') return await testDeepSeek(key ?? store.get('deepseekApiKey'));
+      if (provider === 'anthropic') return await testAnthropic(key ?? store.get('anthropicApiKey'));
+      if (provider === 'cli') {
+        claudeCli.resetCache();
+        const status = await claudeCli.getStatus(key ?? store.get('claudeCliPath'));
+        if (!status.ok) return { ok: false, error: status.error || 'No se pudo ejecutar Claude Code.' };
+        return { ok: true, ...status };
+      }
+      return { ok: false, error: 'Proveedor desconocido' };
+    } catch (err) {
+      return { ok: false, error: err.message, code: err.code };
+    }
   });
 
   // ===== Carpeta de proyecto =====
-  ipcMain.handle('folder:pick', async () => {
-    const win = getWindow();
+  ipcMain.handle('folder:pick', async (event, current) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
     const result = await dialog.showOpenDialog(win, {
-      properties: ['openDirectory'],
+      properties: ['openDirectory', 'createDirectory'],
       title: 'Selecciona la carpeta del proyecto',
+      defaultPath: validFolder(current) || validFolder(store.get('lastProjectFolder')) || app.getPath('documents'),
     });
     if (result.canceled || result.filePaths.length === 0) return null;
     const folder = result.filePaths[0];
-    store.set('lastProjectFolder', folder);
+    store.setSetting('lastProjectFolder', folder);
     return folder;
   });
+  ipcMain.handle('folder:exists', (_e, folder) => !!validFolder(folder));
 
   // ===== Chat =====
-  // payload: { model: 'deepseek'|'claude', messages, projectFolder }
-  ipcMain.handle('chat:send', async (_e, payload) => {
-    const win = getWindow();
-    const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-    const abortController = new AbortController();
-    activeRequests.set(requestId, abortController);
+  // payload: { requestId, provider, messages, projectFolder, resume }
+  ipcMain.handle('chat:send', (event, payload) => {
+    const webContents = event.sender;
+    const { requestId, provider, messages } = payload || {};
+    if (!requestId || !Array.isArray(messages)) throw new Error('Petición inválida');
 
-    // Emite eventos de streaming al renderer.
+    const controller = new AbortController();
+    activeRequests.set(requestId, { controller, autoApprove: false, provider });
     const onEvent = (data) => {
-      if (win && !win.isDestroyed()) {
-        win.webContents.send('chat:event', { requestId, ...data });
-      }
+      if (!webContents.isDestroyed()) webContents.send('chat:event', { requestId, ...data });
     };
+    const projectFolder = validFolder(payload.projectFolder);
+    if (payload.projectFolder && !projectFolder) {
+      onEvent({ type: 'notice', level: 'warning', text: `La carpeta del proyecto ya no existe: ${payload.projectFolder}` });
+    }
 
-    // Pide confirmación al usuario antes de modify/delete. Devuelve booleano.
-    const confirmDestructive = (toolName, args) => {
-      return new Promise((resolve) => {
-        const id = `cf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        pendingConfirmations.set(id, resolve);
-        if (win && !win.isDestroyed()) {
-          win.webContents.send('confirm:request', { id, toolName, args });
-        } else {
-          resolve(false);
-        }
-      });
-    };
+    // Las sesiones de Claude Code se guardan por carpeta: solo se reanuda si
+    // la carpeta de trabajo es la misma en la que se creó la sesión.
+    let resume = payload.resume && payload.resume.sessionId ? payload.resume : null;
+    if (resume) {
+      const cwd = path.resolve(projectFolder || claudeCli.workspaceDir()).toLowerCase();
+      if (!resume.cwd || path.resolve(resume.cwd).toLowerCase() !== cwd) resume = null;
+    }
 
-    // Lanzamos la llamada en background y devolvemos requestId inmediatamente.
-    (async () => {
-      try {
-        if (payload.model === 'deepseek') {
-          await chatService.sendToDeepSeek({
-            messages: payload.messages,
-            projectFolder: payload.projectFolder,
-            apiKey: store.get('deepseekApiKey'),
-            hasFolder: !!payload.projectFolder,
-            confirmDestructive,
-            onEvent,
-            signal: abortController.signal,
-          });
-        } else if (payload.model === 'claude') {
-          // Decidimos qué motor usar según la configuración:
-          //   'cli'  → siempre Claude Code (Max)
-          //   'api'  → siempre Anthropic API (key)
-          //   'auto' (default) → API si hay key, CLI si no
-          const claudeMode = store.get('claudeMode') || 'auto';
-          const anthropicApiKey = store.get('anthropicApiKey') || '';
-          let route = 'cli';
-          if (claudeMode === 'api') route = 'api';
-          else if (claudeMode === 'cli') route = 'cli';
-          else route = anthropicApiKey ? 'api' : 'cli';
-
-          if (route === 'api') {
-            await chatService.sendToClaudeAPI({
-              messages: payload.messages,
-              projectFolder: payload.projectFolder,
-              apiKey: anthropicApiKey,
-              model: store.get('claudeApiModel') || '',
-              hasFolder: !!payload.projectFolder,
-              confirmDestructive,
-              onEvent,
-              signal: abortController.signal,
-            });
-          } else {
-            await chatService.sendToClaude({
-              messages: payload.messages,
-              projectFolder: payload.projectFolder,
-              resumeSessionId: payload.claudeSessionId || null,
-              onEvent,
-              signal: abortController.signal,
-            });
-          }
-        } else {
-          onEvent({ type: 'error', message: `Modelo desconocido: ${payload.model}` });
+    runTurn({
+      provider,
+      messages,
+      projectFolder,
+      resume,
+      onEvent,
+      signal: controller.signal,
+      requestApproval: makeApprover(webContents, requestId),
+    })
+      .catch((err) => {
+        if (isAbort(err, controller.signal)) onEvent({ type: 'stopped' });
+        else {
+          console.error('[chat] error:', err);
+          onEvent({ type: 'error', message: err.message || String(err), code: err.code || 'ERROR' });
         }
-      } catch (err) {
-        if (err.name !== 'AbortError' && err.name !== 'CanceledError') {
-          onEvent({ type: 'error', message: err.message || String(err) });
-        }
-      } finally {
+      })
+      .finally(() => {
+        cancelApprovals(requestId);
         activeRequests.delete(requestId);
         onEvent({ type: 'done' });
-      }
-    })();
+      });
 
-    return { requestId };
+    return { ok: true };
   });
 
-  // ===== Parar streaming =====
   ipcMain.handle('chat:stop', (_e, requestId) => {
-    const controller = activeRequests.get(requestId);
-    if (controller) {
-      controller.abort();
-      activeRequests.delete(requestId);
+    const entry = activeRequests.get(requestId);
+    if (entry) {
+      cancelApprovals(requestId);
+      entry.controller.abort();
     }
     return true;
   });
 
-  // ===== Compactación de conversación =====
-  // Pide al modelo elegido un resumen del chat actual y devuelve el texto
-  // completo (no streaming a la UI). Reusa el mismo enrutamiento que chat:send
-  // pero captura los tokens en un buffer en lugar de propagarlos al renderer.
+  // Resumen de la conversación (para "Compactar"): sin herramientas ni UI.
   ipcMain.handle('chat:summarize', async (_e, payload) => {
-    let collected = '';
-    const onEvent = (data) => {
-      if (data.type === 'delta') collected += data.text;
-      else if (data.type === 'final') collected += data.text || '';
-    };
-    // No se piden confirmaciones durante una compactación: si el modelo
-    // intentara usar tools destructivas, las rechazamos automáticamente.
-    const confirmDestructive = () => Promise.resolve(false);
-
+    let text = '';
+    const controller = new AbortController();
     try {
-      if (payload.model === 'deepseek') {
-        await chatService.sendToDeepSeek({
-          messages: payload.messages,
-          projectFolder: null, // sin tools durante el resumen
-          apiKey: store.get('deepseekApiKey'),
-          hasFolder: false,
-          confirmDestructive,
-          onEvent,
-        });
-      } else if (payload.model === 'claude') {
-        const claudeMode = store.get('claudeMode') || 'auto';
-        const anthropicApiKey = store.get('anthropicApiKey') || '';
-        const route =
-          claudeMode === 'api'
-            ? 'api'
-            : claudeMode === 'cli'
-            ? 'cli'
-            : anthropicApiKey
-            ? 'api'
-            : 'cli';
-        if (route === 'api') {
-          await chatService.sendToClaudeAPI({
-            messages: payload.messages,
-            projectFolder: null,
-            apiKey: anthropicApiKey,
-            model: store.get('claudeApiModel') || '',
-            hasFolder: false,
-            confirmDestructive,
-            onEvent,
-          });
-        } else {
-          await chatService.sendToClaude({
-            messages: payload.messages,
-            projectFolder: null,
-            resumeSessionId: null, // arrancamos fresco para resumir
-            onEvent,
-          });
-        }
-      }
+      await runTurn({
+        provider: payload.provider,
+        messages: payload.messages,
+        projectFolder: null,
+        resume: null,
+        tools: false,
+        persistSession: false,
+        signal: controller.signal,
+        requestApproval: async () => false,
+        onEvent: (ev) => {
+          if (ev.type === 'block_delta' && ev.kind === 'text') text += ev.text;
+        },
+      });
+      return { text: text.trim() };
     } catch (err) {
-      return { error: err.message || String(err), text: collected };
+      return { error: err.message || String(err), text: text.trim() };
     }
-    return { text: collected };
   });
 
-  // ===== Confirmaciones =====
-  ipcMain.handle('confirm:resolve', (_e, id, approved) => {
-    const resolver = pendingConfirmations.get(id);
-    if (resolver) {
-      pendingConfirmations.delete(id);
-      resolver(Boolean(approved));
+  // ===== Aprobaciones =====
+  ipcMain.handle('approval:resolve', (_e, id, decision) => {
+    const entry = pendingApprovals.get(id);
+    if (!entry) return false;
+    pendingApprovals.delete(id);
+    const approved = !!decision?.approved;
+    if (approved && decision?.approveAll) {
+      const req = activeRequests.get(entry.requestId);
+      if (req) req.autoApprove = true;
+      // Aprueba también las que ya estuvieran en cola para esta respuesta.
+      for (const [otherId, other] of pendingApprovals) {
+        if (other.requestId !== entry.requestId) continue;
+        pendingApprovals.delete(otherId);
+        other.resolve(true);
+        if (!other.webContents.isDestroyed()) other.webContents.send('approval:cancel', { id: otherId });
+      }
     }
+    entry.resolve(approved);
     return true;
   });
 
-  // ===== Archivos generados / modificados =====
-  // Abre el archivo con la app por defecto del SO (Word para .docx, etc.).
-  // Devuelve string vacío en éxito o el mensaje de error de Electron.
+  // ===== Archivos =====
   ipcMain.handle('shell:openPath', async (_e, filePath) => {
-    if (!filePath || typeof filePath !== 'string') return 'ruta inválida';
+    if (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) return 'El archivo no existe.';
+    // Nunca ejecutamos archivos ejecutables/scripts: se muestran en el Explorador.
+    if (EXEC_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+      shell.showItemInFolder(filePath);
+      return '';
+    }
     return shell.openPath(filePath);
   });
-  // Abre el Explorador con el archivo resaltado (no abre el archivo en sí).
   ipcMain.handle('shell:showInFolder', (_e, filePath) => {
     if (!filePath || typeof filePath !== 'string') return false;
-    shell.showItemInFolder(filePath);
+    if (fs.existsSync(filePath)) shell.showItemInFolder(filePath);
+    else if (fs.existsSync(path.dirname(filePath))) shell.openPath(path.dirname(filePath));
+    return true;
+  });
+  ipcMain.handle('shell:openExternal', (_e, url) => {
+    if (typeof url === 'string' && /^(https?:|mailto:)/i.test(url)) shell.openExternal(url);
     return true;
   });
 
-  // ===== Conversaciones (historial tipo ChatGPT) =====
-  ipcMain.handle('conversations:list', () => store.listConversations());
-  ipcMain.handle('conversations:get', (_e, id) => store.getConversation(id));
-  ipcMain.handle('conversations:save', (_e, conv) => store.saveConversation(conv));
-  ipcMain.handle('conversations:delete', (_e, id) => store.deleteConversation(id));
+  // ===== Conversaciones =====
+  ipcMain.handle('conversations:list', () => conversations.list());
+  ipcMain.handle('conversations:get', (_e, id) => conversations.get(id));
+  ipcMain.handle('conversations:save', (_e, conv) => conversations.save(conv));
+  ipcMain.handle('conversations:delete', (_e, id) => conversations.remove(id));
+  ipcMain.handle('conversations:export', async (event, id) => {
+    const conv = await conversations.get(id);
+    if (!conv) return { ok: false, error: 'No existe la conversación.' };
+    const safeName = (conv.title || 'conversacion').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '').slice(0, 80).trim() || 'conversacion';
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const result = await dialog.showSaveDialog(win, {
+      title: 'Exportar conversación',
+      defaultPath: path.join(app.getPath('documents'), `${safeName}.md`),
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (result.canceled || !result.filePath) return { ok: false, canceled: true };
+    await fsp.writeFile(result.filePath, toMarkdown(conv), 'utf-8');
+    return { ok: true, path: result.filePath };
+  });
+
+  ipcMain.handle('app:info', () => ({
+    version: app.getVersion(),
+    electron: process.versions.electron,
+    platform: process.platform,
+    userData: app.getPath('userData'),
+  }));
 }
 
-module.exports = { registerIpcHandlers };
+// Al cerrar la ventana se cancelan las peticiones en curso (y sus procesos).
+function abortAll() {
+  for (const [requestId, entry] of activeRequests) {
+    cancelApprovals(requestId);
+    entry.controller.abort();
+  }
+}
+
+module.exports = { registerIpcHandlers, abortAll };

@@ -1,112 +1,84 @@
 # DualMind
 
-App de escritorio Windows 11 (Electron + React) para chatear con **DeepSeek** y **Claude** en una misma conversación, manteniendo el contexto al cambiar de modelo. Permite leer y crear archivos en una carpeta de proyecto seleccionada por el usuario; las modificaciones y borrados requieren confirmación explícita.
+App de escritorio para Windows 11 (Electron + React) para chatear con **DeepSeek** y **Claude** en una misma conversación. Puedes cambiar de modelo en cualquier momento: ambos reciben el historial completo. Opcionalmente, eliges una carpeta de proyecto y los modelos pueden leer y modificar archivos en ella, siempre con tu aprobación.
 
 ## Requisitos
 
-- **Windows 11**
-- **Node.js 18+** (probado con 22.20.0). Comprueba con: `node --version`
-- **Claude Code CLI** instalado y disponible en el `PATH` (probado con `claude --version` → `2.1.123`).
-  - Si no lo tienes: `npm install -g @anthropic-ai/claude-code` y luego haz login con `claude` la primera vez.
-  - DualMind invoca el binario `claude` como subproceso (`spawn`). **No usa el token OAuth directamente.**
-- Una **API key de DeepSeek** (https://platform.deepseek.com/).
+- Windows 11 y **Node.js 18+** (probado con 22.20).
+- Para DeepSeek: una **API key** de https://platform.deepseek.com/api_keys.
+- Para Claude, una de estas dos opciones:
+  - **Claude Code** (usa tu suscripción Pro/Max): `npm install -g @anthropic-ai/claude-code` y ejecuta `claude` una vez para iniciar sesión. DualMind lo detecta solo.
+  - **API de Anthropic**: una API key de https://platform.claude.com/settings/keys (se factura por uso).
 
-## Instalación
+## Uso
 
 ```bash
-git clone <repo> dualmind
-cd dualmind
 npm install
+npm run dev      # desarrollo: Vite + Electron con recarga en caliente
+npm start        # compila el front y abre la app (sin servidor de desarrollo)
+npm run build    # genera el instalador de Windows en release/
 ```
 
-## Uso en desarrollo
+1. Abre **Configuración** (`Ctrl+,`) y pega tu API key de DeepSeek (botón **Probar** para comprobarla).
+2. En la pestaña **Claude** elige cómo conectar: *Automático* (API si hay key, si no Claude Code), *Claude Code* o *API*.
+3. Opcional: elige una **carpeta de proyecto** desde la cabecera.
+4. Elige **DeepSeek** o **Claude** en el compositor y escribe. `Enter` envía, `Shift+Enter` hace salto de línea, `Esc` detiene la respuesta.
 
-```bash
-npm run dev
-```
+### Modelos
 
-Esto arranca:
+| Proveedor | Modelos | Ajustes |
+|---|---|---|
+| DeepSeek | `deepseek-flash` (V4.1 Flash), `deepseek-v4-pro` o ID personalizado | Razonamiento: desactivado / bajo / alto / máximo |
+| Claude (API) | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` o ID personalizado | Esfuerzo: bajo … máximo. Razonamiento adaptativo visible. Fallback automático del servidor si el modelo declina una petición. |
+| Claude Code | Predeterminado, Opus, Sonnet, Haiku, Fable | Permisos (ver abajo) |
 
-- **Vite** en `http://localhost:5173` (sirve el front React).
-- **Electron** que carga la URL de Vite con hot reload.
+### Archivos y permisos
 
-La primera vez se abrirá la pantalla de configuración pidiendo tu **API key de DeepSeek**. Pégala y guárdala — queda almacenada localmente con `electron-store` (NO se sube a ningún servidor que no sea `api.deepseek.com`).
+- **DeepSeek y Claude (API)** usan las herramientas de DualMind: `list_files`, `read_file` (sin confirmación) y `create_file`, `edit_file`, `modify_file`, `delete_file` (**siempre piden aprobación**, mostrando el diff o el contenido). Las rutas están encerradas en la carpeta del proyecto (incluidos enlaces simbólicos) y no se pueden borrar carpetas con contenido.
+- **Claude Code** usa sus propias herramientas. Con el permiso *Preguntar siempre* (por defecto), DualMind muestra la aprobación para escribir/editar archivos y ejecutar comandos, aunque tu configuración global de Claude Code los permita. *Aceptar ediciones* solo pregunta por comandos y *Sin confirmaciones* no pregunta nada.
+- En el modal de aprobación: `Ctrl+Enter` aprueba, `Esc` rechaza, y **Aprobar todo en esta respuesta** evita más preguntas hasta que termine esa respuesta.
 
-### Flujo básico
+### Conversaciones
 
-1. Pega la API key de DeepSeek en **Configuración**.
-2. Click en **Carpeta de proyecto** y elige la carpeta donde quieres que los modelos puedan operar.
-3. Elige el modelo (**DeepSeek** o **Claude**) en el toggle del sidebar.
-4. Escribe un mensaje. **Enter** para enviar, **Shift+Enter** para salto de línea.
-5. Cambia de modelo cuando quieras: el siguiente turno usará el nuevo modelo recibiendo el historial completo.
+- Se guardan localmente en `%APPDATA%\dual-chat-app\conversations\` (un archivo por conversación). Las de versiones anteriores se migran solas la primera vez, dejando una copia de seguridad `config.backup-<fecha>.json`.
+- Desde la barra lateral o el menú `⋯` de la cabecera: renombrar, fijar, exportar a Markdown, eliminar y **compactar** (resume la conversación en un chat nuevo para ahorrar contexto).
+- Puedes editar un mensaje tuyo (se descarta lo posterior) o regenerar la última respuesta con cualquiera de los dos modelos.
+- Con Claude Code, DualMind reanuda la sesión del CLI cuando es posible y le pasa lo que haya dicho DeepSeek entretanto.
 
-### Tools de archivos (DeepSeek)
+### Atajos
 
-DeepSeek tiene acceso a estas tools dentro de la carpeta seleccionada:
-
-| Tool | Confirmación |
+| Atajo | Acción |
 |---|---|
-| `list_files` | No |
-| `read_file` | No |
-| `create_file` | No |
-| `modify_file` | **Sí** (modal con preview) |
-| `delete_file` | **Sí** (modal de confirmación) |
-
-Todas las paths se resuelven contra la carpeta de proyecto. Cualquier intento de salir del sandbox (vía `..`) es rechazado.
-
-### Tools de archivos (Claude)
-
-Claude Code maneja archivos con **sus propias tools internas** cuando se le indica una carpeta como CWD. DualMind invoca `claude -p <prompt> --output-format stream-json --verbose` con la carpeta de proyecto como directorio de trabajo del subproceso.
-
-## Build de producción
-
-```bash
-npm run build
-```
-
-Genera el bundle de Vite en `dist/` y el instalador NSIS de Windows con `electron-builder`.
+| `Ctrl+N` | Nueva conversación |
+| `Ctrl+B` | Mostrar/ocultar barra lateral |
+| `Ctrl+K` | Buscar conversaciones |
+| `Ctrl+Shift+M` | Alternar DeepSeek / Claude |
+| `Ctrl+,` | Configuración |
+| `Esc` | Detener la respuesta |
+| `F12` | Herramientas de desarrollo |
 
 ## Estructura
 
 ```
-DualMind/
-├── package.json
-├── vite.config.js, tailwind.config.js, postcss.config.js
-├── index.html
-├── electron/
-│   ├── main.js              # Entry point de Electron
-│   ├── preload.js           # Bridge seguro renderer ↔ main
-│   ├── ipcHandlers.js       # Handlers IPC (settings, folder, chat, confirm)
-│   ├── chatService.js       # sendToDeepSeek (axios SSE) y sendToClaude (spawn)
-│   ├── fileTools.js         # list/read/create/modify/delete sandboxed
-│   └── store.js             # electron-store wrapper
-└── src/
-    ├── main.jsx, App.jsx, index.css
-    ├── components/
-    │   ├── ChatView.jsx, MessageBubble.jsx, InputBar.jsx
-    │   ├── ModelSelector.jsx, FolderPicker.jsx
-    │   ├── SettingsPanel.jsx, ConfirmModal.jsx
-    └── hooks/
-        ├── useChat.js, useSettings.js
+electron/
+  main.js            ventana y seguridad (sandbox, navegación y enlaces externos)
+  preload.js         API expuesta al renderer (window.api)
+  ipcHandlers.js     canales IPC, enrutado de proveedores y aprobaciones
+  store.js           ajustes validados (electron-store)
+  conversations.js   almacenamiento por archivo + migración
+  tools.js           herramientas de archivos para DeepSeek / Claude API
+  fileTools.js       operaciones de archivos encerradas en la carpeta
+  history.js         historial compartido y prompt de sistema
+  providers/         deepseek.js, anthropic.js (SDK oficial), claudeCli.js
+src/
+  App.jsx            composición de la interfaz
+  hooks/             useChat (streaming), useConversations, useSettings
+  components/        Sidebar, ChatView, Message, Blocks, InputBar, SettingsPanel, ApprovalModal…
+  lib/               modelos, diff, imágenes, iconos, lógica de eventos
 ```
-
-## Seguridad
-
-- `contextIsolation: true` y `nodeIntegration: false` en Electron.
-- El `preload.js` expone solo APIs específicas (`window.api.*`) — el renderer **nunca** accede a Node directamente.
-- La API key de DeepSeek vive en `electron-store` (en `%APPDATA%\dual-chat-app\config.json`).
-- Sandbox de archivos validado con `path.resolve` + comparación de prefijo.
 
 ## Solución de problemas
 
-| Problema | Causa | Solución |
-|---|---|---|
-| Modal "API key inválida (401)" | Key vacía o caducada | Abre Configuración y pégala de nuevo |
-| Modal "Claude Code no está instalado o no está en PATH" | Falta `claude` en `PATH` | Instala con `npm i -g @anthropic-ai/claude-code` y reinicia DualMind |
-| `npm run dev` se queda colgado en `wait-on` | Vite no levantó (puerto 5173 ocupado) | Cierra el proceso que tiene 5173 o cambia el puerto en `vite.config.js` (también en `dev:electron`) |
-| Mensaje "Path fuera del sandbox" | El modelo intentó acceder fuera de la carpeta | Comportamiento esperado — pídele que use rutas relativas dentro de la carpeta |
-
-## Notas legales
-
-- DualMind invoca el CLI oficial de Claude (`claude -p`) como subproceso. Esto es uso permitido de la herramienta. **No** se lee, copia ni reusa el token OAuth almacenado por Claude Code.
-- La conversación con DeepSeek viaja a `api.deepseek.com` — léete sus términos.
+- **"No se encontró Claude Code"**: comprueba `claude --version` en una terminal o indica la ruta en Configuración → Claude → Ruta del ejecutable.
+- **"La API key de DeepSeek no es válida" / sin saldo**: revisa la key y el saldo en platform.deepseek.com.
+- Para probar con otra carpeta de datos: `set DUALMIND_USER_DATA=C:\ruta && npm start`.

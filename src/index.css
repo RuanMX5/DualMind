@@ -2,27 +2,262 @@
 @tailwind components;
 @tailwind utilities;
 
-html, body, #root {
-  height: 100%;
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+  body {
+    margin: 0;
+    background: #0c0c0e;
+    color: #ededf2;
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+  }
+  ::selection {
+    background: rgba(129, 152, 255, 0.35);
+  }
+  button {
+    -webkit-tap-highlight-color: transparent;
+  }
+  :focus-visible {
+    outline: 2px solid rgba(129, 152, 255, 0.7);
+    outline-offset: 2px;
+  }
 }
 
-body {
-  margin: 0;
-  -webkit-font-smoothing: antialiased;
+@layer components {
+  /* Región arrastrable de la barra de título (Electron). */
+  .drag {
+    -webkit-app-region: drag;
+    user-select: none;
+  }
+  .no-drag {
+    -webkit-app-region: no-drag;
+  }
+
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-[13px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50;
+  }
+  .btn-primary {
+    @apply btn bg-ink-100 text-ink-950 hover:bg-white;
+  }
+  .btn-secondary {
+    @apply btn bg-white/[0.06] text-ink-100 hover:bg-white/[0.1];
+  }
+  .btn-ghost {
+    @apply btn text-ink-300 hover:bg-white/[0.06] hover:text-ink-100;
+  }
+  .btn-danger {
+    @apply btn bg-red-500/90 text-white hover:bg-red-500;
+  }
+  .icon-btn {
+    @apply inline-flex h-8 w-8 items-center justify-center rounded-lg text-ink-400 transition-colors hover:bg-white/[0.06] hover:text-ink-100 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+  .input {
+    @apply w-full rounded-lg border border-white/[0.08] bg-ink-950/60 px-3 py-2 text-[13px] text-ink-100 placeholder-ink-500 transition-colors focus:border-white/20 focus:outline-none;
+  }
+  input[type='radio'] {
+    accent-color: #d97757;
+  }
+  select.input option {
+    background: #17171c;
+    color: #ededf2;
+  }
+  .label {
+    @apply mb-1.5 block text-[12px] font-medium text-ink-300;
+  }
+  .hint {
+    @apply mt-1.5 text-[12px] leading-relaxed text-ink-500;
+  }
+  .kbd {
+    @apply rounded border border-white/10 bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-ink-300;
+  }
+  .menu {
+    @apply z-[70] min-w-[200px] animate-scale-in rounded-xl border border-white/[0.08] bg-ink-850/95 p-1 shadow-pop backdrop-blur-xl;
+  }
+  .menu-item {
+    @apply flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] text-ink-200 transition-colors hover:bg-white/[0.06] disabled:pointer-events-none disabled:opacity-40;
+  }
+  .shimmer-text {
+    background: linear-gradient(90deg, #6b6b78 0%, #6b6b78 35%, #d7d7de 50%, #6b6b78 65%, #6b6b78 100%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    @apply animate-shimmer;
+  }
 }
 
-/* Scrollbar oscuro cálido para combinar con el tema (paleta stone) */
+/* Barras de desplazamiento discretas */
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
 ::-webkit-scrollbar-track {
-  background: #1c1917; /* stone-900 */
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #44403c; /* stone-700 */
-  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #57534e; /* stone-600 */
+  background: rgba(255, 255, 255, 0.16);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* ===== Markdown de los mensajes ===== */
+.markdown {
+  @apply prose prose-invert max-w-none text-[15px] leading-[1.7];
+  --tw-prose-body: #d7d7de;
+  --tw-prose-headings: #ededf2;
+  --tw-prose-bold: #ededf2;
+  --tw-prose-links: #8198ff;
+  --tw-prose-bullets: #5c5c69;
+  --tw-prose-counters: #8c8c99;
+  --tw-prose-quotes: #b5b5c0;
+  --tw-prose-quote-borders: #3b3b46;
+  --tw-prose-hr: rgba(255, 255, 255, 0.08);
+  --tw-prose-th-borders: rgba(255, 255, 255, 0.12);
+  --tw-prose-td-borders: rgba(255, 255, 255, 0.06);
+  --tw-prose-code: #ededf2;
+}
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+.markdown p {
+  margin: 0.7em 0;
+}
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  @apply font-display tracking-tight;
+  margin: 1.3em 0 0.55em;
+}
+.markdown h1 {
+  font-size: 1.5em;
+}
+.markdown h2 {
+  font-size: 1.28em;
+}
+.markdown h3 {
+  font-size: 1.1em;
+}
+.markdown ul,
+.markdown ol {
+  margin: 0.6em 0;
+  padding-left: 1.4em;
+}
+.markdown li {
+  margin: 0.25em 0;
+}
+.markdown li > p {
+  margin: 0.25em 0;
+}
+.markdown :not(pre) > code {
+  @apply rounded-md border border-white/[0.06] bg-white/[0.06] px-1.5 py-[1px] font-mono text-[0.86em] font-normal text-ink-100;
+}
+.markdown :not(pre) > code::before,
+.markdown :not(pre) > code::after {
+  content: none;
+}
+.markdown pre {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+.markdown table {
+  @apply my-4 w-full text-[13.5px];
+}
+.markdown th {
+  @apply bg-white/[0.03] px-3 py-2 text-left font-semibold;
+}
+.markdown td {
+  @apply px-3 py-2;
+}
+.markdown blockquote {
+  @apply not-italic;
+}
+.markdown a {
+  @apply no-underline hover:underline;
+}
+.markdown hr {
+  margin: 1.6em 0;
+}
+
+/* Resaltado de sintaxis (highlight.js), paleta propia */
+.hljs {
+  color: #d7d7de;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #6b6b78;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-section,
+.hljs-doctag {
+  color: #c792ea;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-meta .hljs-string {
+  color: #a5d6a7;
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable.constant_ {
+  color: #f6b26b;
+}
+.hljs-title,
+.hljs-title.function_,
+.hljs-title.class_ {
+  color: #82aaff;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #ffcb6b;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-params {
+  color: #89ddff;
+}
+.hljs-tag,
+.hljs-name {
+  color: #f07178;
+}
+.hljs-deletion {
+  color: #ff8a80;
+}
+.hljs-meta {
+  color: #8c8c99;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
 }

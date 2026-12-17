@@ -1,286 +1,343 @@
-// Input estilo Claude web: card grande con textarea, previews de imágenes
-// adjuntas, botón "+" para subir archivo, selector de modelo y botón enviar.
-// Soporta pegar imágenes con Ctrl+V y agregarlas con el botón "+".
-import { useEffect, useRef, useState } from 'react';
-import ModelSelector from './ModelSelector.jsx';
-import ModelDropdown from './ModelDropdown.jsx';
+// Compositor: texto, imágenes, proveedor, modelo y enviar/detener.
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Dropdown, ProviderDot, Segmented } from './ui.jsx';
+import {
+  CLAUDE_API_MODELS,
+  CLAUDE_CLI_MODELS,
+  CLAUDE_EFFORTS,
+  CLAUDE_PERMISSIONS,
+  DEEPSEEK_MODELS,
+  DEEPSEEK_THINKING,
+  claudeRoute,
+  formatTokens,
+  prettyModel,
+} from '../lib/models.js';
+import { MAX_ATTACHMENTS, prepareImage } from '../lib/images.js';
+import { IconArrowUp, IconCheck, IconChevronDown, IconPaperclip, IconSettings, IconStop, IconX } from '../lib/icons.jsx';
 
-function fileToDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(r.result);
-    r.onerror = reject;
-    r.readAsDataURL(file);
-  });
+function modelChipLabel(provider, settings) {
+  if (provider === 'deepseek') return prettyModel(settings.deepseekModel).replace(/^DeepSeek /, '') || 'DeepSeek';
+  if (claudeRoute(settings) === 'api') return prettyModel(settings.claudeApiModel);
+  const m = CLAUDE_CLI_MODELS.find((x) => x.id === settings.claudeCliModel);
+  return m && m.id ? `Claude Code · ${m.label}` : settings.claudeCliModel ? `Claude Code · ${settings.claudeCliModel}` : 'Claude Code';
 }
 
-function shortName(name, max = 24) {
-  if (!name || name.length <= max) return name;
-  const dot = name.lastIndexOf('.');
-  if (dot < 0) return name.slice(0, max - 1) + '…';
-  const ext = name.slice(dot);
-  return name.slice(0, max - ext.length - 1) + '…' + ext;
+function SectionTitle({ children }) {
+  return <div className="px-2.5 pb-1 pt-2 text-[11px] font-medium uppercase tracking-wide text-ink-500">{children}</div>;
 }
 
-export default function InputBar({
-  onSend,
-  disabled,
-  isStreaming,
-  onStop,
-  editingValue,
-  onCancelEdit,
-  model,
-  onChangeModel,
-  settings,
-  updateSetting,
-  lastClaudeModelId,
-}) {
+function ModelItem({ label, desc, selected, onClick }) {
+  return (
+    <button className="menu-item items-start" onClick={onClick}>
+      <span className="mt-0.5 w-4 flex-shrink-0">{selected && <IconCheck size={14} className="text-ink-100" />}</span>
+      <span className="min-w-0">
+        <span className="block text-[13px] text-ink-100">{label}</span>
+        {desc && <span className="block text-[11.5px] text-ink-500">{desc}</span>}
+      </span>
+    </button>
+  );
+}
+
+function ModelMenu({ provider, settings, onSetting, onOpenSettings, close }) {
+  const pick = (key, value) => {
+    onSetting(key, value);
+    close();
+  };
+  if (provider === 'deepseek') {
+    const custom = !DEEPSEEK_MODELS.some((m) => m.id === settings.deepseekModel);
+    return (
+      <>
+        <SectionTitle>Modelo de DeepSeek</SectionTitle>
+        {DEEPSEEK_MODELS.map((m) => (
+          <ModelItem key={m.id} {...m} selected={settings.deepseekModel === m.id} onClick={() => pick('deepseekModel', m.id)} />
+        ))}
+        {custom && <ModelItem label={settings.deepseekModel} desc="Modelo personalizado" selected onClick={close} />}
+        <SectionTitle>Razonamiento</SectionTitle>
+        <div className="px-2 pb-2">
+          <Segmented size="sm" options={DEEPSEEK_THINKING} value={settings.deepseekThinking} onChange={(v) => onSetting('deepseekThinking', v)} />
+        </div>
+        <Footer onOpenSettings={onOpenSettings} close={close} section="deepseek" />
+      </>
+    );
+  }
+  if (claudeRoute(settings) === 'api') {
+    const custom = !CLAUDE_API_MODELS.some((m) => m.id === settings.claudeApiModel);
+    return (
+      <>
+        <SectionTitle>Modelo de Claude (API)</SectionTitle>
+        {CLAUDE_API_MODELS.map((m) => (
+          <ModelItem key={m.id} {...m} selected={settings.claudeApiModel === m.id} onClick={() => pick('claudeApiModel', m.id)} />
+        ))}
+        {custom && <ModelItem label={settings.claudeApiModel} desc="Modelo personalizado" selected onClick={close} />}
+        <SectionTitle>Esfuerzo</SectionTitle>
+        <div className="px-2 pb-2">
+          <Segmented size="sm" options={CLAUDE_EFFORTS} value={settings.claudeEffort} onChange={(v) => onSetting('claudeEffort', v)} />
+        </div>
+        <Footer onOpenSettings={onOpenSettings} close={close} section="claude" />
+      </>
+    );
+  }
+  return (
+    <>
+      <SectionTitle>Modelo en Claude Code</SectionTitle>
+      {CLAUDE_CLI_MODELS.map((m) => (
+        <ModelItem key={m.id || 'default'} {...m} selected={settings.claudeCliModel === m.id} onClick={() => pick('claudeCliModel', m.id)} />
+      ))}
+      <SectionTitle>Permisos</SectionTitle>
+      {CLAUDE_PERMISSIONS.map((p) => (
+        <ModelItem key={p.id} label={p.label} desc={p.desc} selected={settings.claudePermissions === p.id} onClick={() => pick('claudePermissions', p.id)} />
+      ))}
+      <Footer onOpenSettings={onOpenSettings} close={close} section="claude" />
+    </>
+  );
+}
+
+function Footer({ onOpenSettings, close, section }) {
+  return (
+    <div className="mt-1 border-t border-white/[0.06] pt-1">
+      <button
+        className="menu-item text-ink-400"
+        onClick={() => {
+          close();
+          onOpenSettings(section);
+        }}
+      >
+        <IconSettings size={14} /> Más ajustes…
+      </button>
+    </div>
+  );
+}
+
+function ContextRing({ usage }) {
+  if (!usage?.contextTokens || !usage?.contextWindow) return null;
+  const pct = Math.min(1, usage.contextTokens / usage.contextWindow);
+  const r = 7;
+  const c = 2 * Math.PI * r;
+  const color = pct > 0.85 ? '#f87171' : pct > 0.6 ? '#fbbf24' : '#8c8c99';
+  return (
+    <div
+      className="flex h-8 items-center gap-1.5 px-1.5 text-[11.5px] text-ink-500"
+      title={`Contexto usado: ${formatTokens(usage.contextTokens)} de ${formatTokens(usage.contextWindow)} tokens (${Math.round(pct * 100)}%)`}
+    >
+      <svg width="18" height="18" viewBox="0 0 18 18" className="-rotate-90">
+        <circle cx="9" cy="9" r={r} fill="none" stroke="rgba(255,255,255,0.1)" strokeWidth="2" />
+        <circle cx="9" cy="9" r={r} fill="none" stroke={color} strokeWidth="2" strokeDasharray={`${pct * c} ${c}`} strokeLinecap="round" />
+      </svg>
+      {pct >= 0.01 ? `${Math.round(pct * 100)}%` : formatTokens(usage.contextTokens)}
+    </div>
+  );
+}
+
+export const InputBar = forwardRef(function InputBar(
+  { provider, onProviderChange, settings, onSetting, streaming, disabled, onSend, onStop, usage, onOpenSettings, onError },
+  ref
+) {
   const [text, setText] = useState('');
-  const [attachments, setAttachments] = useState([]); // [{id, dataUrl, name, type, size}]
+  const [attachments, setAttachments] = useState([]);
+  const [dragging, setDragging] = useState(false);
   const textareaRef = useRef(null);
-  const fileInputRef = useRef(null);
+  const fileRef = useRef(null);
+  const composing = useRef(false);
 
-  const isEditing = editingValue !== null && editingValue !== undefined;
+  useImperativeHandle(ref, () => ({
+    focus: () => textareaRef.current?.focus(),
+    setText: (t) => {
+      setText(t);
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        el.focus();
+        el.setSelectionRange(t.length, t.length);
+      });
+    },
+    addFiles,
+  }));
 
-  // Auto-resize del textarea según contenido.
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 200) + 'px';
+    el.style.height = Math.min(el.scrollHeight, Math.round(window.innerHeight * 0.4)) + 'px';
   }, [text]);
 
-  // Cuando entramos en modo edición, precargamos el texto y enfocamos.
-  useEffect(() => {
-    if (isEditing) {
-      setText(editingValue);
-      textareaRef.current?.focus();
-      const len = editingValue.length;
-      requestAnimationFrame(() => {
-        textareaRef.current?.setSelectionRange(len, len);
-      });
+  async function addFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f.type?.startsWith('image/'));
+    if (files.length === 0) return;
+    const room = MAX_ATTACHMENTS - attachments.length;
+    if (room <= 0) {
+      onError?.(`Máximo ${MAX_ATTACHMENTS} imágenes por mensaje.`);
+      return;
     }
-  }, [isEditing, editingValue]);
-
-  const addFiles = async (files) => {
-    const incoming = [];
-    for (const f of files) {
-      if (!f.type?.startsWith('image/')) continue;
+    const prepared = [];
+    for (const f of files.slice(0, room)) {
       try {
-        const dataUrl = await fileToDataUrl(f);
-        incoming.push({
-          id: 'a_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-          dataUrl,
-          name: f.name || 'imagen.png',
-          type: f.type,
-          size: f.size,
-        });
-      } catch {
-        // Ignoramos archivos que no pudimos leer.
+        prepared.push(await prepareImage(f));
+      } catch (err) {
+        onError?.(err.message);
       }
     }
-    if (incoming.length) setAttachments((prev) => [...prev, ...incoming]);
-  };
+    if (files.length > room) onError?.(`Máximo ${MAX_ATTACHMENTS} imágenes por mensaje.`);
+    setAttachments((prev) => [...prev, ...prepared].slice(0, MAX_ATTACHMENTS));
+  }
 
-  const onPaste = (e) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const files = [];
-    for (const item of items) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f && f.type.startsWith('image/')) files.push(f);
-      }
-    }
-    if (files.length) {
-      e.preventDefault();
-      addFiles(files);
+  const canSend = !streaming && !disabled && (text.trim() || attachments.length > 0);
+
+  const submit = async () => {
+    if (!canSend) return;
+    const ok = await onSend({ text, attachments });
+    if (ok !== false) {
+      setText('');
+      setAttachments([]);
     }
   };
 
-  const onPickFile = () => fileInputRef.current?.click();
-  const onFileChange = (e) => {
-    addFiles(Array.from(e.target.files || []));
-    e.target.value = ''; // permite reseleccionar el mismo archivo
-  };
-
-  const removeAttachment = (id) =>
-    setAttachments((prev) => prev.filter((a) => a.id !== id));
-
-  const submit = () => {
-    const trimmed = text.trim();
-    if ((!trimmed && attachments.length === 0) || disabled) return;
-    onSend(trimmed, attachments);
-    setText('');
-    setAttachments([]);
-  };
-
-  const cancel = () => {
-    setText('');
-    setAttachments([]);
-    onCancelEdit?.();
-  };
-
-  const onKeyDown = (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      submit();
-    } else if (e.key === 'Escape' && isEditing) {
-      e.preventDefault();
-      cancel();
-    }
-  };
-
-  const canSend = !disabled && (text.trim() || attachments.length > 0);
+  const isClaude = provider === 'claude';
+  const accent = isClaude ? 'focus-within:border-claude/40' : 'focus-within:border-deepseek/40';
 
   return (
-    <div className="px-4 pb-4 pt-2 bg-stone-900">
-      <div className="max-w-3xl mx-auto">
-        {isEditing && (
-          <div className="bg-amber-900/30 border border-amber-800/50 rounded-t-2xl px-4 py-2 flex items-center justify-between text-sm">
-            <span className="text-amber-200">
-              Editando mensaje. Al enviar se descartará el resto de la conversación a partir de él.
-            </span>
-            <button
-              onClick={cancel}
-              className="text-amber-300 hover:text-amber-100 underline text-xs ml-3"
-            >
-              Cancelar (Esc)
-            </button>
+    <div className="mx-auto w-full max-w-3xl px-6 pb-4">
+      <div
+        className={`relative rounded-[22px] border border-white/[0.08] bg-ink-850 shadow-composer transition-colors ${accent} ${
+          dragging ? 'border-dashed border-white/30' : ''
+        }`}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer.types).includes('Files')) {
+            e.preventDefault();
+            setDragging(true);
+          }
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          addFiles(e.dataTransfer.files);
+        }}
+      >
+        {attachments.length > 0 && (
+          <div className="flex flex-wrap gap-2 px-4 pt-3.5">
+            {attachments.map((a) => (
+              <div key={a.id} className="group/att relative">
+                <img src={a.dataUrl} alt={a.name} title={a.name} className="h-16 w-16 rounded-lg border border-white/[0.08] object-cover" />
+                <button
+                  onClick={() => setAttachments((prev) => prev.filter((x) => x.id !== a.id))}
+                  className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full border border-white/10 bg-ink-700 text-ink-200 opacity-0 transition-opacity hover:bg-ink-600 group-hover/att:opacity-100"
+                  aria-label="Quitar imagen"
+                >
+                  <IconX size={11} />
+                </button>
+              </div>
+            ))}
           </div>
         )}
-        <div
-          className={`bg-stone-800 border border-stone-700/70 ${
-            isEditing ? 'rounded-b-2xl rounded-t-none border-t-0' : 'rounded-3xl'
-          } shadow-lg focus-within:border-stone-600 transition-colors`}
-        >
-          {/* Previews de imágenes adjuntas */}
-          {attachments.length > 0 && (
-            <div className="flex flex-wrap gap-2 p-3 pb-1">
-              {attachments.map((a) => (
-                <div
-                  key={a.id}
-                  className="relative group w-20 h-20 rounded-lg overflow-hidden border border-stone-700 bg-stone-950"
-                  title={a.name}
-                >
-                  <img
-                    src={a.dataUrl}
-                    alt={a.name}
-                    className="w-full h-full object-cover"
-                  />
-                  <button
-                    onClick={() => removeAttachment(a.id)}
-                    className="absolute top-1 right-1 w-5 h-5 rounded-full bg-stone-900/80 hover:bg-stone-900 text-stone-200 flex items-center justify-center text-xs opacity-0 group-hover:opacity-100 transition-opacity"
-                    title="Quitar"
-                  >
-                    ✕
-                  </button>
-                  <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 to-transparent text-[10px] text-stone-200 px-1.5 pt-3 pb-1 truncate">
-                    {shortName(a.name)}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <textarea
-            ref={textareaRef}
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
-            placeholder="Escribe un mensaje…"
-            rows={1}
-            className="w-full bg-transparent text-stone-100 placeholder-stone-500 px-5 pt-4 pb-2 resize-none focus:outline-none"
-            style={{ minHeight: '52px', maxHeight: '200px' }}
-            disabled={disabled}
+        <textarea
+          ref={textareaRef}
+          value={text}
+          rows={1}
+          disabled={disabled}
+          placeholder={isClaude ? 'Escribe a Claude…' : 'Escribe a DeepSeek…'}
+          onChange={(e) => setText(e.target.value)}
+          onCompositionStart={() => (composing.current = true)}
+          onCompositionEnd={() => (composing.current = false)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !composing.current) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+          onPaste={(e) => {
+            const files = Array.from(e.clipboardData?.files || []);
+            if (files.some((f) => f.type.startsWith('image/'))) {
+              e.preventDefault();
+              addFiles(files);
+            }
+          }}
+          className="block max-h-[40vh] w-full resize-none bg-transparent px-5 pb-2 pt-4 text-[15px] leading-relaxed text-ink-100 placeholder-ink-500 outline-none"
+        />
+        <div className="flex items-center gap-1 px-2.5 pb-2.5">
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              addFiles(e.target.files);
+              e.target.value = '';
+            }}
           />
+          <button className="icon-btn" title="Adjuntar imágenes" aria-label="Adjuntar imágenes" onClick={() => fileRef.current?.click()}>
+            <IconPaperclip size={17} />
+          </button>
 
-          <div className="flex items-center justify-between px-3 pb-2.5 pt-1">
-            <div className="flex items-center gap-2">
+          <div className="ml-1 flex items-center rounded-full border border-white/[0.07] bg-black/20 p-0.5">
+            {['deepseek', 'claude'].map((p) => (
               <button
-                onClick={onPickFile}
-                disabled={disabled}
-                className="w-8 h-8 rounded-full border border-stone-700/70 text-stone-300 hover:bg-stone-700/50 disabled:opacity-50 flex items-center justify-center transition-colors"
-                title="Adjuntar imagen"
+                key={p}
+                onClick={() => onProviderChange(p)}
+                className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-[12.5px] font-medium transition-colors ${
+                  provider === p ? 'bg-white/[0.1] text-ink-100' : 'text-ink-400 hover:text-ink-200'
+                }`}
+                title={`Responder con ${p === 'claude' ? 'Claude' : 'DeepSeek'} (Ctrl+Shift+M para alternar)`}
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
+                <ProviderDot provider={p} size={6} />
+                {p === 'claude' ? 'Claude' : 'DeepSeek'}
               </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                multiple
-                onChange={onFileChange}
-                className="hidden"
-              />
-              <ModelSelector value={model} onChange={onChangeModel} />
-              <ModelDropdown
-                provider={model}
-                settings={settings}
-                updateSetting={updateSetting}
-                lastClaudeModelId={lastClaudeModelId}
-              />
-            </div>
-            {isStreaming ? (
+            ))}
+          </div>
+
+          <Dropdown
+            side="top"
+            className="w-[300px]"
+            trigger={({ toggle, open }) => (
+              <button
+                onClick={toggle}
+                className={`flex h-8 max-w-[220px] items-center gap-1 rounded-lg px-2.5 text-[12.5px] transition-colors ${
+                  open ? 'bg-white/[0.08] text-ink-100' : 'text-ink-400 hover:bg-white/[0.05] hover:text-ink-200'
+                }`}
+              >
+                <span className="truncate">{modelChipLabel(provider, settings)}</span>
+                <IconChevronDown size={13} className="flex-shrink-0" />
+              </button>
+            )}
+          >
+            {({ close }) => (
+              <ModelMenu provider={provider} settings={settings} onSetting={onSetting} onOpenSettings={onOpenSettings} close={close} />
+            )}
+          </Dropdown>
+
+          <div className="ml-auto flex items-center gap-1">
+            <ContextRing usage={usage} />
+            {streaming ? (
               <button
                 onClick={onStop}
-                className="bg-red-600 hover:bg-red-500 text-white w-8 h-8 rounded-full flex items-center justify-center transition-colors animate-pulse"
-                title="Detener generación"
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-ink-100 text-ink-950 transition-colors hover:bg-white"
+                title="Detener (Esc)"
+                aria-label="Detener"
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                >
-                  <rect x="6" y="6" width="12" height="12" rx="2" />
-                </svg>
+                <IconStop size={14} />
               </button>
             ) : (
               <button
                 onClick={submit}
                 disabled={!canSend}
-                className={`${
-                  isEditing
-                    ? 'bg-amber-600 hover:bg-amber-500'
-                    : 'bg-orange-600 hover:bg-orange-500'
-                } disabled:bg-stone-700 disabled:text-stone-500 text-white w-8 h-8 rounded-full flex items-center justify-center transition-colors`}
-                title={isEditing ? 'Reenviar' : 'Enviar (Enter)'}
+                className="flex h-8 w-8 items-center justify-center rounded-full bg-ink-100 text-ink-950 transition-all hover:bg-white disabled:bg-white/[0.08] disabled:text-ink-500"
+                title="Enviar (Enter)"
+                aria-label="Enviar"
               >
-                <svg
-                  width="16"
-                  height="16"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <line x1="12" y1="19" x2="12" y2="5" />
-                  <polyline points="5 12 12 5 19 12" />
-                </svg>
+                <IconArrowUp size={16} strokeWidth={2.25} />
               </button>
             )}
           </div>
         </div>
-        <div className="text-center text-[11px] text-stone-600 mt-2">
-          Enter para enviar · Shift+Enter salto de línea · Ctrl+V para pegar imágenes
-        </div>
+        {dragging && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[22px] bg-ink-850/90 text-[13px] text-ink-300">
+            Suelta las imágenes para adjuntarlas
+          </div>
+        )}
+      </div>
+      <div className="mt-2 text-center text-[11px] text-ink-600">
+        Los modelos pueden equivocarse. Revisa los cambios antes de aprobarlos.
       </div>
     </div>
   );
-}
+});

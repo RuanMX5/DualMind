@@ -1,403 +1,537 @@
-// Componente raíz: layout estilo Claude web. Sidebar (logo + Nuevo chat +
-// Recientes + Configuración) y panel principal con header del chat (título +
-// carpeta del proyecto), área de mensajes centrada y barra de entrada.
-import { useEffect, useState } from 'react';
-import { useSettings } from './hooks/useSettings.js';
-import { useChat } from './hooks/useChat.js';
+// Componente raíz: compone barra lateral, cabecera, chat y compositor.
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSettings, useProviderStatus } from './hooks/useSettings.js';
 import { useConversations } from './hooks/useConversations.js';
-import ChatView from './components/ChatView.jsx';
-import InputBar from './components/InputBar.jsx';
-import FolderPicker from './components/FolderPicker.jsx';
-import SettingsPanel from './components/SettingsPanel.jsx';
-import ConfirmModal from './components/ConfirmModal.jsx';
-import ConversationList from './components/ConversationList.jsx';
-import ContextBar from './components/ContextBar.jsx';
+import { useChat } from './hooks/useChat.js';
+import { Sidebar } from './components/Sidebar.jsx';
+import { ChatView } from './components/ChatView.jsx';
+import { InputBar } from './components/InputBar.jsx';
+import { EmptyState } from './components/EmptyState.jsx';
+import { SettingsPanel } from './components/SettingsPanel.jsx';
+import { ApprovalModal } from './components/ApprovalModal.jsx';
+import { ConfirmDialog, Dropdown, ToastProvider, useToast } from './components/ui.jsx';
+import { genId, slimForSend } from './lib/chat.js';
+import {
+  IconCompress,
+  IconDownload,
+  IconFolder,
+  IconFolderOpen,
+  IconMore,
+  IconPencil,
+  IconPlus,
+  IconSidebar,
+  IconTrash,
+  IconX,
+} from './lib/icons.jsx';
 
-export default function App() {
-  const { settings, updateSetting, loaded } = useSettings();
-  const {
-    list: conversations,
-    currentId,
-    currentConv,
-    loaded: convLoaded,
-    newConversation,
-    selectConversation,
-    removeConversation,
-    updateLocalTitle,
-    updateCurrentConv,
-    createCompactedConversation,
-  } = useConversations();
+const SUMMARY_PROMPT =
+  'Resume esta conversación para poder continuarla en un chat nuevo. Incluye: el objetivo del usuario, las decisiones tomadas, ' +
+  'el estado actual del trabajo (archivos tocados y cambios), los problemas pendientes y los próximos pasos. Sé conciso pero no ' +
+  'omitas detalles técnicos importantes (nombres de archivos, funciones, comandos, errores). Responde solo con el resumen.';
 
-  // Cuando Claude reporta su session_id, lo guardamos en la conversación
-  // activa para poder reanudarla con `--resume` en turnos siguientes.
-  const onSessionInfo = ({ model: m, sessionId }) => {
-    if (m === 'claude' && sessionId) {
-      updateCurrentConv({ claudeSessionId: sessionId });
-    }
-  };
+function basename(p) {
+  return (p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || p;
+}
 
-  const {
-    messages,
-    isStreaming,
-    error,
-    sendMessage,
-    truncateBefore,
-    stopStreaming,
-    waitingFirstToken,
-  } = useChat({
-    conversationId: currentId,
-    onTitleChange: updateLocalTitle,
-    onSessionInfo,
-  });
+function lastProviderOf(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'assistant' && (messages[i].model === 'claude' || messages[i].model === 'deepseek')) return messages[i].model;
+  }
+  return null;
+}
 
-  const [model, setModel] = useState('deepseek');
-  const [showSettings, setShowSettings] = useState(false);
-  const [confirmRequest, setConfirmRequest] = useState(null);
-  const [editingValue, setEditingValue] = useState(null);
+function FolderChip({ folder, onPick, onClear }) {
+  if (!folder) {
+    return (
+      <button
+        onClick={onPick}
+        className="no-drag flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] text-ink-400 transition-colors hover:bg-white/[0.05] hover:text-ink-200"
+        title="Elegir la carpeta del proyecto"
+      >
+        <IconFolder size={14} />
+        Sin carpeta
+      </button>
+    );
+  }
+  return (
+    <div className="no-drag">
+      <Dropdown
+        trigger={({ toggle, open }) => (
+          <button
+            onClick={toggle}
+            className={`flex h-7 max-w-[260px] items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] transition-colors ${
+              open ? 'border-white/[0.12] bg-white/[0.06] text-ink-100' : 'border-white/[0.07] text-ink-300 hover:bg-white/[0.05] hover:text-ink-100'
+            }`}
+            title={folder}
+          >
+            <IconFolder size={14} className="flex-shrink-0" />
+            <span className="truncate">{basename(folder)}</span>
+          </button>
+        )}
+      >
+        {({ close }) => (
+          <>
+            <div className="max-w-[320px] truncate px-2.5 pb-1.5 pt-1 font-mono text-[11.5px] text-ink-500" title={folder}>
+              {folder}
+            </div>
+            <button
+              className="menu-item"
+              onClick={() => {
+                close();
+                window.api.openPath(folder);
+              }}
+            >
+              <IconFolderOpen size={14} /> Abrir en el Explorador
+            </button>
+            <button
+              className="menu-item"
+              onClick={() => {
+                close();
+                onPick();
+              }}
+            >
+              <IconFolder size={14} /> Cambiar carpeta…
+            </button>
+            <button
+              className="menu-item"
+              onClick={() => {
+                close();
+                onClear();
+              }}
+            >
+              <IconX size={14} /> Quitar carpeta
+            </button>
+          </>
+        )}
+      </Dropdown>
+    </div>
+  );
+}
+
+function AppInner() {
+  const toast = useToast();
+  const { settings, update } = useSettings();
+  const { status, checking, refresh: refreshStatus } = useProviderStatus(settings);
+  const convs = useConversations();
+
+  const [provider, setProvider] = useState('deepseek');
+  const [sidebarOpen, setSidebarOpen] = useState(() => localStorage.getItem('sidebar') !== 'closed');
+  const [settingsState, setSettingsState] = useState({ open: false, tab: 'general' });
+  const [approvals, setApprovals] = useState([]);
+  const [confirmDelete, setConfirmDelete] = useState(null);
+  const [renamingTitle, setRenamingTitle] = useState(null);
   const [compacting, setCompacting] = useState(false);
-  // Estado del sidebar: persiste en localStorage entre sesiones.
-  const [sidebarOpen, setSidebarOpen] = useState(() => {
-    const saved = localStorage.getItem('sidebarOpen');
-    return saved === null ? true : saved === 'true';
+  const inputRef = useRef(null);
+  const sidebarRef = useRef(null);
+
+  const notifyError = useCallback((msg) => toast(msg, { type: 'error' }), [toast]);
+
+  const chat = useChat({
+    conversationId: convs.currentId,
+    defaultFolder: settings?.lastProjectFolder || null,
+    onSaved: convs.upsert,
+    onError: notifyError,
   });
+
+  const safeUpdate = useCallback(
+    async (key, value) => {
+      try {
+        return await update(key, value);
+      } catch (err) {
+        notifyError(`No se pudo guardar el ajuste: ${err.message?.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`);
+        return null;
+      }
+    },
+    [update, notifyError]
+  );
 
   useEffect(() => {
-    localStorage.setItem('sidebarOpen', String(sidebarOpen));
+    localStorage.setItem('sidebar', sidebarOpen ? 'open' : 'closed');
   }, [sidebarOpen]);
 
+  // Al abrir una conversación se continúa con el último modelo que respondió.
+  const providerInitFor = useRef(null);
   useEffect(() => {
-    if (!loaded) return;
-    if (settings.defaultModel) setModel(settings.defaultModel);
-    if (!settings.deepseekApiKey) setShowSettings(true);
-  }, [loaded, settings.defaultModel, settings.deepseekApiKey]);
+    if (!settings || chat.loading || chat.loadedId !== convs.currentId || providerInitFor.current === convs.currentId) return;
+    providerInitFor.current = convs.currentId;
+    setProvider(lastProviderOf(chat.messages) || settings.defaultModel || 'deepseek');
+  }, [settings, chat.loading, chat.loadedId, chat.messages, convs.currentId]);
 
+  // Aprobaciones pedidas por el backend.
   useEffect(() => {
-    const cleanup = window.api.onConfirmRequest((req) => setConfirmRequest(req));
-    return cleanup;
+    const offReq = window.api.onApprovalRequest((req) => setApprovals((q) => [...q, req]));
+    const offCancel = window.api.onApprovalCancel(({ id }) => setApprovals((q) => q.filter((r) => r.id !== id)));
+    return () => {
+      offReq();
+      offCancel();
+    };
   }, []);
 
-  // Cambiar la carpeta afecta SOLO a la conversación activa. También guardamos
-  // como sugerencia para futuras conversaciones nuevas. Invalidamos la sesión
-  // de Claude porque el cwd del proceso cambia y la sesión vieja referenciaba
-  // el directorio anterior.
-  const onSelectFolder = async () => {
-    const folder = await window.api.pickFolder();
-    if (folder) {
-      updateCurrentConv({ projectFolder: folder, claudeSessionId: null });
-      await updateSetting('lastProjectFolder', folder);
-    }
-  };
+  const resolveApproval = useCallback((id, decision) => {
+    setApprovals((q) => q.filter((r) => r.id !== id));
+    window.api.resolveApproval(id, decision);
+  }, []);
 
-  // Decide si reusar la sesión de Claude para --resume. Solo es seguro hacerlo
-  // si: (a) el modelo elegido es Claude, y (b) el último turno asistente
-  // también fue Claude (sino la sesión interna ignoró un turno de DeepSeek).
-  const pickClaudeSession = () => {
-    if (model !== 'claude') return null;
-    if (!currentConv?.claudeSessionId) return null;
-    const lastAssistant = [...messages].reverse().find((m) => m.role === 'assistant');
-    if (lastAssistant && lastAssistant.model && lastAssistant.model !== 'claude') {
-      return null;
-    }
-    return currentConv.claudeSessionId;
-  };
+  const openSettings = useCallback((tab = 'general') => setSettingsState({ open: true, tab }), []);
 
-  const onSend = (content, attachments) => {
-    setEditingValue(null);
-    sendMessage({
-      content,
-      model,
-      projectFolder: currentConv?.projectFolder || null,
-      attachments,
-      claudeSessionId: pickClaudeSession(),
-    });
-  };
+  const newConversation = useCallback(() => {
+    convs.createDraft();
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, [convs]);
 
-  const onEditMessage = (index) => {
-    if (isStreaming) return;
-    const target = messages[index];
-    if (!target || target.role !== 'user') return;
-    truncateBefore(index);
-    setEditingValue(target.content);
-    // Editar un mensaje rompe la linealidad de la sesión interna de Claude
-    // (la sesión todavía tiene los turnos posteriores que el front borró).
-    // La invalidamos para arrancar fresco la próxima vez.
-    if (currentConv?.claudeSessionId) {
-      updateCurrentConv({ claudeSessionId: null });
-    }
-  };
+  const send = useCallback(
+    ({ text, attachments }) => {
+      if (provider === 'deepseek' && status?.deepseek && !status.deepseek.configured) {
+        toast('Añade tu API key de DeepSeek para empezar.', { type: 'error' });
+        openSettings('deepseek');
+        return false;
+      }
+      return chat.send({ text, attachments, provider });
+    },
+    [chat, provider, status, toast, openSettings]
+  );
 
-  const onCancelEdit = () => setEditingValue(null);
+  const onEdit = useCallback(
+    (index, text) => {
+      const original = chat.messages[index];
+      chat.send({ text, attachments: original?.attachments || [], provider, editIndex: index });
+    },
+    [chat, provider]
+  );
 
-  const onChangeModel = (newModel) => {
-    setModel(newModel);
-    updateSetting('defaultModel', newModel);
-  };
+  const onRegenerate = useCallback(
+    (p) => {
+      setProvider(p);
+      chat.regenerate(p);
+    },
+    [chat]
+  );
 
-  const onSelectConversation = (id) => {
-    if (isStreaming) return;
-    setEditingValue(null);
-    selectConversation(id);
-  };
+  const pickFolder = useCallback(async () => {
+    const folder = await window.api.pickFolder(chat.meta.projectFolder);
+    if (folder) chat.setProjectFolder(folder);
+  }, [chat]);
 
-  const onNewConversation = () => {
-    if (isStreaming) return;
-    setEditingValue(null);
-    newConversation(settings.lastProjectFolder || null);
-  };
+  const exportConversation = useCallback(
+    async (id) => {
+      const r = await window.api.exportConversation(id);
+      if (r?.ok) toast('Conversación exportada.', { type: 'success' });
+      else if (r && !r.canceled) notifyError(r.error || 'No se pudo exportar.');
+    },
+    [toast, notifyError]
+  );
 
-  // Compactar el chat: pide al modelo un resumen de la conversación actual y
-  // crea una nueva conversación pre-poblada con ese resumen como contexto
-  // inicial. La conversación original queda intacta en el historial.
-  const onCompact = async () => {
-    if (isStreaming || compacting) return;
-    if (!messages || messages.length < 2) return;
+  const compact = useCallback(async () => {
+    if (chat.isStreaming || compacting || chat.messages.length < 2) return;
     setCompacting(true);
     try {
-      const summaryRequest = {
-        role: 'user',
-        content: `Resume esta conversación de forma compacta para que pueda continuarla en un nuevo chat sin perder lo importante. Incluí en formato markdown:
-
-1. **Proyecto y contexto**: carpeta, tecnologías, objetivo general.
-2. **Decisiones técnicas** importantes tomadas hasta ahora.
-3. **Cambios o tareas** completadas.
-4. **Estado actual** y próximos pasos pendientes.
-5. **Archivos clave** mencionados o modificados (con paths).
-
-Sé conciso pero completo. NO repitas el chat literal — solo lo esencial para continuar.`,
-      };
-      // Pasamos los messages del UI sin attachments ni placeholders vacíos.
-      const cleanMessages = messages
-        .filter((m) => m.content || m.blocks?.length || m.attachments?.length)
-        .map(({ attachments: _a, blocks: _b, usage: _u, modelId: _mi, route: _r, ...rest }) => rest);
-      const result = await window.api.summarize({
-        model,
-        messages: [...cleanMessages, summaryRequest],
+      const messages = [...slimForSend(chat.messages), { role: 'user', content: SUMMARY_PROMPT }];
+      const r = await window.api.summarize({ provider, messages });
+      if (!r?.text) {
+        notifyError(`No se pudo resumir la conversación${r?.error ? `: ${r.error}` : '.'}`);
+        return;
+      }
+      const title = chat.meta.title || 'Conversación';
+      const now = Date.now();
+      await convs.createWith({
+        title: `${title} (continuación)`,
+        customTitle: true,
+        projectFolder: chat.meta.projectFolder || null,
+        messages: [
+          { id: genId(), role: 'user', content: `Este es el resumen de nuestra conversación anterior («${title}»):\n\n${r.text}`, createdAt: now },
+          {
+            id: genId(),
+            role: 'assistant',
+            model: provider,
+            content: 'Perfecto, tengo el contexto de la conversación anterior. ¿Cómo seguimos?',
+            blocks: [{ type: 'text', text: 'Perfecto, tengo el contexto de la conversación anterior. ¿Cómo seguimos?' }],
+            createdAt: now,
+          },
+        ],
       });
-      if (result?.error) {
-        alert(`No se pudo compactar: ${result.error}`);
-        return;
-      }
-      const summary = (result?.text || '').trim();
-      if (!summary) {
-        alert('La compactación devolvió un resumen vacío. Probá de nuevo.');
-        return;
-      }
-      createCompactedConversation(currentConv, summary);
+      toast('Conversación compactada en un chat nuevo.', { type: 'success' });
+    } catch (err) {
+      notifyError(err.message || String(err));
     } finally {
       setCompacting(false);
     }
-  };
+  }, [chat, compacting, provider, convs, toast, notifyError]);
 
-  const resolveConfirm = (approved) => {
-    if (confirmRequest) {
-      window.api.resolveConfirm(confirmRequest.id, approved);
-      setConfirmRequest(null);
-    }
-  };
+  const deleteConversation = useCallback(
+    async (conv) => {
+      setConfirmDelete(null);
+      try {
+        await convs.remove(conv.id);
+      } catch (err) {
+        notifyError(`No se pudo eliminar: ${err.message}`);
+      }
+    },
+    [convs, notifyError]
+  );
+
+  const renameCurrent = useCallback(
+    async (title) => {
+      setRenamingTitle(null);
+      const clean = (title || '').trim();
+      if (!clean || clean === chat.meta.title) return;
+      chat.markRenamed(clean);
+      if (convs.isSaved(convs.currentId)) await convs.rename(convs.currentId, clean);
+    },
+    [chat, convs]
+  );
+
+  // Atajos de teclado globales.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.defaultPrevented) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const modalOpen = settingsState.open || approvals.length > 0 || !!confirmDelete;
+      if (e.key === 'Escape' && chat.isStreaming && !modalOpen) {
+        e.preventDefault();
+        chat.stop();
+        return;
+      }
+      if (!mod || modalOpen) return;
+      const k = e.key.toLowerCase();
+      if (k === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        newConversation();
+      } else if (k === 'b') {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (k === 'k') {
+        e.preventDefault();
+        setSidebarOpen(true);
+        requestAnimationFrame(() => sidebarRef.current?.focusSearch());
+      } else if (k === ',') {
+        e.preventDefault();
+        openSettings();
+      } else if (k === 'm' && e.shiftKey) {
+        e.preventDefault();
+        setProvider((p) => (p === 'claude' ? 'deepseek' : 'claude'));
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [chat, settingsState.open, approvals.length, confirmDelete, newConversation, openSettings]);
+
+  // Soltar imágenes en cualquier parte de la ventana.
+  useEffect(() => {
+    const over = (e) => e.preventDefault();
+    const drop = (e) => {
+      e.preventDefault();
+      if (e.dataTransfer?.files?.length) inputRef.current?.addFiles(e.dataTransfer.files);
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('drop', drop);
+    };
+  }, []);
+
+  if (!settings || !convs.loaded) {
+    return <div className="drag h-full bg-ink-950" />;
+  }
+
+  const lastUsage = [...chat.messages].reverse().find((m) => m.role === 'assistant' && m.usage)?.usage;
+  const isEmpty = !chat.loading && chat.messages.length === 0;
+  const title = chat.meta.title || 'Nueva conversación';
 
   return (
-    <div className="h-full flex bg-stone-900 text-stone-100">
-      {/* Sidebar estilo Claude web (colapsable con animación). El wrapper
-          anima el ancho mientras el contenido interno mantiene w-64 para no
-          aplastarse durante la transición. */}
-      <div
-        className={`flex-shrink-0 overflow-hidden transition-[width] duration-300 ease-in-out ${
-          sidebarOpen ? 'w-64' : 'w-0'
-        }`}
-      >
-      <aside className="w-64 h-full bg-stone-950 border-r border-stone-800/80 flex flex-col">
-        {/* Cabecera con logo y botón colapsar */}
-        <div className="px-4 py-4 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="w-6 h-6 rounded-md bg-orange-500 flex items-center justify-center text-stone-950 font-bold text-sm flex-shrink-0">
-              D
-            </span>
-            <h1 className="text-base font-semibold text-stone-100 truncate">DualMind</h1>
-          </div>
-          <button
-            onClick={() => setSidebarOpen(false)}
-            className="text-stone-400 hover:text-stone-200 hover:bg-stone-800 rounded-md p-1 transition-colors"
-            title="Ocultar sidebar"
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <line x1="9" y1="3" x2="9" y2="21" />
-            </svg>
-          </button>
-        </div>
-
-        <div className="px-3">
-          <button
-            onClick={onNewConversation}
-            disabled={isStreaming}
-            className="w-full flex items-center gap-2 text-sm text-stone-200 hover:bg-stone-800 disabled:opacity-50 rounded-md px-3 py-2 transition-colors"
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2.5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
-            Nuevo chat
-          </button>
-        </div>
-
-        {/* Lista de conversaciones */}
-        <div className="flex-1 px-3 min-h-0 flex flex-col">
-          {convLoaded && (
-            <ConversationList
-              list={conversations}
-              currentId={currentId}
-              onSelect={onSelectConversation}
-              onDelete={removeConversation}
-              disabled={isStreaming}
-            />
-          )}
-        </div>
-
-        {/* Footer: configuración */}
-        <div className="border-t border-stone-800/80 p-3">
-          <button
-            onClick={() => setShowSettings(true)}
-            className="w-full flex items-center gap-2 text-sm text-stone-400 hover:text-stone-200 hover:bg-stone-800 rounded-md px-3 py-2 transition-colors"
-          >
-            <svg
-              width="14"
-              height="14"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            Configuración
-          </button>
-        </div>
-      </aside>
-      </div>
-
-      {/* Panel del chat */}
-      <main className="flex-1 flex flex-col min-w-0 bg-stone-900">
-        {/* Header del chat: (toggle si está oculto) + título + carpeta.
-            El botón de mostrar sidebar también anima su aparición. */}
-        <header className="border-b border-stone-800/80 px-4 py-3 flex items-center gap-3">
-          <button
-            onClick={() => setSidebarOpen(true)}
-            disabled={sidebarOpen}
-            aria-hidden={sidebarOpen}
-            tabIndex={sidebarOpen ? -1 : 0}
-            className={`text-stone-400 hover:text-stone-200 hover:bg-stone-800 rounded-md transition-all duration-300 ease-in-out overflow-hidden ${
-              sidebarOpen
-                ? 'opacity-0 w-0 p-0 pointer-events-none'
-                : 'opacity-100 w-7 p-1'
-            }`}
-            title="Mostrar sidebar"
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="18" height="18" rx="2" ry="2" />
-              <line x1="9" y1="3" x2="9" y2="21" />
-            </svg>
-          </button>
-          <div className="flex-1 min-w-0">
-            <span className="text-sm font-medium text-stone-200 truncate block">
-              {currentConv?.title || 'Nueva conversación'}
-            </span>
-          </div>
-          <FolderPicker
-            compact
-            folder={currentConv?.projectFolder}
-            onPick={onSelectFolder}
-          />
-        </header>
-
-        {error && (
-          <div className="bg-red-900/40 border-b border-red-800/60 px-4 py-2 text-sm text-red-200 whitespace-pre-wrap">
-            {error.message}
-            {error.code === 'NO_API_KEY' || error.code === 'UNAUTHORIZED' ? (
-              <button onClick={() => setShowSettings(true)} className="ml-2 underline">
-                Abrir configuración
-              </button>
-            ) : null}
-          </div>
-        )}
-
-        <ChatView
-          messages={messages}
-          waitingFirstToken={waitingFirstToken}
-          onEditMessage={onEditMessage}
-          canEdit={!isStreaming}
-        />
-
-        <ContextBar
-          messages={messages}
-          currentModel={model}
-          onCompact={onCompact}
-          compacting={compacting}
-        />
-
-        <InputBar
-          onSend={onSend}
-          disabled={isStreaming}
-          isStreaming={isStreaming}
-          onStop={stopStreaming}
-          editingValue={editingValue}
-          onCancelEdit={onCancelEdit}
-          model={model}
-          onChangeModel={onChangeModel}
-          settings={settings}
-          updateSetting={updateSetting}
-          lastClaudeModelId={(() => {
-            // Último modelId de un mensaje Claude para que el dropdown lo
-            // muestre como label cuando el modo es CLI (read-only).
-            for (let i = messages.length - 1; i >= 0; i--) {
-              const m = messages[i];
-              if (m.role === 'assistant' && m.model === 'claude' && m.modelId) {
-                return m.modelId;
-              }
-            }
-            return null;
-          })()}
-        />
-      </main>
-
-      {showSettings && (
-        <SettingsPanel
-          settings={settings}
-          updateSetting={updateSetting}
-          onClose={() => setShowSettings(false)}
+    <div className="flex h-full bg-ink-950 text-ink-100">
+      {sidebarOpen && (
+        <Sidebar
+          ref={sidebarRef}
+          list={convs.list}
+          currentId={convs.currentId}
+          onSelect={convs.select}
+          onNew={newConversation}
+          onRename={async (id, t) => {
+            await convs.rename(id, t);
+            if (id === convs.currentId) chat.markRenamed(t);
+          }}
+          onTogglePin={convs.togglePin}
+          onExport={exportConversation}
+          onDelete={setConfirmDelete}
+          onOpenSettings={openSettings}
+          onCollapse={() => setSidebarOpen(false)}
         />
       )}
 
-      {confirmRequest && <ConfirmModal request={confirmRequest} onResolve={resolveConfirm} />}
+      <main className="flex min-w-0 flex-1 flex-col">
+        <header className="drag flex h-11 flex-shrink-0 items-center gap-1.5 border-b border-white/[0.04] pl-3 pr-[150px]">
+          {!sidebarOpen && (
+            <>
+              <button className="no-drag icon-btn" onClick={() => setSidebarOpen(true)} title="Mostrar barra lateral (Ctrl+B)" aria-label="Mostrar barra lateral">
+                <IconSidebar size={17} />
+              </button>
+              <button className="no-drag icon-btn" onClick={newConversation} title="Nueva conversación (Ctrl+N)" aria-label="Nueva conversación">
+                <IconPlus size={17} />
+              </button>
+            </>
+          )}
+          {renamingTitle !== null ? (
+            <input
+              autoFocus
+              value={renamingTitle}
+              onChange={(e) => setRenamingTitle(e.target.value)}
+              onBlur={() => renameCurrent(renamingTitle)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') renameCurrent(renamingTitle);
+                if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setRenamingTitle(null);
+                }
+              }}
+              className="no-drag input ml-1 h-7 max-w-[360px] py-0"
+            />
+          ) : (
+            <button
+              className="no-drag ml-1 min-w-0 max-w-[420px] truncate rounded-lg px-2 py-1 text-[13.5px] font-medium text-ink-200 transition-colors hover:bg-white/[0.04]"
+              onDoubleClick={() => setRenamingTitle(chat.meta.title || '')}
+              title="Doble clic para renombrar"
+            >
+              {title}
+            </button>
+          )}
+          <div className="ml-1 flex items-center gap-1">
+            <FolderChip folder={chat.meta.projectFolder} onPick={pickFolder} onClear={() => chat.setProjectFolder(null)} />
+            {chat.messages.length > 0 && (
+              <div className="no-drag">
+                <Dropdown
+                  trigger={({ toggle }) => (
+                    <button className="icon-btn h-7 w-7" onClick={toggle} aria-label="Opciones de la conversación" title="Opciones">
+                      <IconMore size={15} />
+                    </button>
+                  )}
+                >
+                  {({ close }) => (
+                    <>
+                      <button
+                        className="menu-item"
+                        onClick={() => {
+                          close();
+                          setRenamingTitle(chat.meta.title || '');
+                        }}
+                      >
+                        <IconPencil size={14} /> Renombrar
+                      </button>
+                      <button
+                        className="menu-item"
+                        disabled={chat.isStreaming || compacting}
+                        onClick={() => {
+                          close();
+                          compact();
+                        }}
+                      >
+                        <IconCompress size={14} /> Compactar en un chat nuevo
+                      </button>
+                      <button
+                        className="menu-item"
+                        disabled={!convs.isSaved(convs.currentId)}
+                        onClick={() => {
+                          close();
+                          exportConversation(convs.currentId);
+                        }}
+                      >
+                        <IconDownload size={14} /> Exportar a Markdown
+                      </button>
+                      <div className="my-1 h-px bg-white/[0.06]" />
+                      <button
+                        className="menu-item text-red-300 hover:bg-red-500/10"
+                        onClick={() => {
+                          close();
+                          const conv = convs.list.find((c) => c.id === convs.currentId);
+                          if (conv) setConfirmDelete(conv);
+                        }}
+                      >
+                        <IconTrash size={14} /> Eliminar
+                      </button>
+                    </>
+                  )}
+                </Dropdown>
+              </div>
+            )}
+          </div>
+        </header>
+
+        {compacting && (
+          <div className="flex items-center justify-center gap-2 border-b border-white/[0.04] bg-white/[0.02] py-1.5 text-[12.5px] text-ink-400">
+            <span className="h-3 w-3 animate-spin rounded-full border-[1.5px] border-ink-500 border-t-transparent" />
+            Resumiendo la conversación…
+          </div>
+        )}
+
+        {isEmpty ? (
+          <EmptyState
+            status={status}
+            projectFolder={chat.meta.projectFolder}
+            onPickFolder={pickFolder}
+            onSuggestion={(t) => inputRef.current?.setText(t)}
+            onOpenSettings={openSettings}
+          />
+        ) : (
+          <ChatView
+            messages={chat.messages}
+            streaming={chat.streaming}
+            projectFolder={chat.meta.projectFolder}
+            onEdit={onEdit}
+            onRegenerate={onRegenerate}
+            onOpenSettings={() => openSettings(provider === 'claude' ? 'claude' : 'deepseek')}
+          />
+        )}
+
+        <InputBar
+          ref={inputRef}
+          provider={provider}
+          onProviderChange={setProvider}
+          settings={settings}
+          onSetting={safeUpdate}
+          streaming={chat.isStreaming}
+          disabled={chat.loading}
+          onSend={send}
+          onStop={chat.stop}
+          usage={lastUsage}
+          onOpenSettings={openSettings}
+          onError={notifyError}
+        />
+      </main>
+
+      <SettingsPanel
+        open={settingsState.open}
+        initialTab={settingsState.tab}
+        onClose={() => {
+          setSettingsState((s) => ({ ...s, open: false }));
+          refreshStatus();
+        }}
+        settings={settings}
+        update={safeUpdate}
+        status={status}
+        checking={checking}
+        refreshStatus={refreshStatus}
+        toast={toast}
+      />
+
+      <ApprovalModal queue={approvals} onResolve={resolveApproval} />
+
+      <ConfirmDialog
+        open={!!confirmDelete}
+        title="¿Eliminar la conversación?"
+        message={confirmDelete ? `«${confirmDelete.title}» se eliminará de forma permanente.` : ''}
+        confirmLabel="Eliminar"
+        danger
+        onConfirm={() => deleteConversation(confirmDelete)}
+        onCancel={() => setConfirmDelete(null)}
+      />
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <AppInner />
+    </ToastProvider>
   );
 }

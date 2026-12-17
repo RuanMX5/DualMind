@@ -1,0 +1,9 @@
+# Dependencias y builds
+node_modules/
+dist/
+release/
+
+# Varios
+*.log
+.DS_Store
+Thumbs.db
