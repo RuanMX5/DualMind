@@ -1,6 +1,6 @@
 # DualMind
 
-App de escritorio para Windows 11 (Electron + React) para chatear con **DeepSeek** y **Claude** en una misma conversación. Puedes cambiar de modelo en cualquier momento: ambos reciben el historial completo. Opcionalmente, eliges una carpeta de proyecto y los modelos pueden leer y modificar archivos en ella, siempre con tu aprobación.
+App de escritorio para Windows 11 (Electron + React) para chatear con **DeepSeek** y **Claude** en una misma conversación y dejarles trabajar en proyectos grandes: archivos de todo el equipo, comandos (Python, npm, git…), procesos en segundo plano, internet, documentos y control del PC (pantalla, ratón y teclado). Puedes cambiar de modelo en cualquier momento: ambos reciben el historial completo.
 
 ## Requisitos
 
@@ -30,13 +30,40 @@ npm run build    # genera el instalador de Windows en release/
 |---|---|---|
 | DeepSeek | `deepseek-flash` (V4.1 Flash), `deepseek-v4-pro` o ID personalizado | Razonamiento: desactivado / bajo / alto / máximo |
 | Claude (API) | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5`, `claude-fable-5-2` o ID personalizado | Esfuerzo: bajo … máximo. Razonamiento adaptativo visible. Fallback automático del servidor si el modelo declina una petición. |
-| Claude Code | Predeterminado, Opus, Sonnet, Haiku, Fable | Permisos (ver abajo) |
+| Claude Code | Predeterminado, Opus, Sonnet, Haiku, Fable | Usa sus propias herramientas; permisos según el modo de DualMind |
 
-### Archivos y permisos
+### Herramientas (DeepSeek y Claude API)
 
-- **DeepSeek y Claude (API)** usan las herramientas de DualMind: `list_files`, `read_file` (sin confirmación) y `create_file`, `edit_file`, `modify_file`, `delete_file` (**siempre piden aprobación**, mostrando el diff o el contenido). Las rutas están encerradas en la carpeta del proyecto (incluidos enlaces simbólicos) y no se pueden borrar carpetas con contenido.
-- **Claude Code** usa sus propias herramientas. Con el permiso *Preguntar siempre* (por defecto), DualMind muestra la aprobación para escribir/editar archivos y ejecutar comandos, aunque tu configuración global de Claude Code los permita. *Aceptar ediciones* solo pregunta por comandos y *Sin confirmaciones* no pregunta nada.
-- En el modal de aprobación: `Ctrl+Enter` aprueba, `Esc` rechaza, y **Aprobar todo en esta respuesta** evita más preguntas hasta que termine esa respuesta.
+Sin límite de pasos por respuesta: el modelo trabaja hasta terminar o hasta que lo detengas.
+
+| Herramienta | Qué hace |
+|---|---|
+| `list_directory`, `read_file`, `glob`, `grep` | Explorar y leer cualquier carpeta del equipo (paginado para proyectos grandes; `read_file` también abre imágenes) |
+| `write_file`, `edit_file`, `move_path`, `copy_path`, `make_directory`, `delete_path` | Cambiar archivos (borrar envía a la Papelera salvo `permanent`) |
+| `run_command`, `process` | PowerShell: Python, npm, git, tests, lanzar programas; procesos en segundo plano con salida en directo |
+| `web_search`, `web_fetch` | Buscar en internet y leer páginas (API de DeepSeek; requiere su key) |
+| `read_document` | PDF, Word, Excel, PowerPoint… (DeepSeek Flash; Claude solo PDF) |
+| `computer` | Ver la pantalla y usar ratón y teclado (modelos con visión: DeepSeek Flash y Claude) |
+
+- La **carpeta del proyecto** es la carpeta de trabajo (comandos y rutas relativas), pero los modelos pueden usar cualquier ruta del PC.
+- Cada respuesta guarda su transcripción exacta (`conversations\transcripts\`), así el siguiente mensaje recuerda lo que se leyó y ejecutó. Si el contexto se llena, se libera la parte antigua automáticamente (en Claude, con la compactación del servidor).
+- Si una respuesta se interrumpe (sin saldo, error de red, Esc o cierre de la app), **Continuar donde se quedó** sigue desde el último paso completado sin volver a pagar lo ya hecho. *Empezar de cero* la descarta.
+- **Control del PC**: mientras está activo aparece un aviso arriba de la pantalla, DualMind se minimiza (configurable) y **`Ctrl+Alt+Q`** lo detiene desde cualquier ventana.
+
+### Permisos
+
+Selector junto a la caja de texto (y en Configuración → Herramientas):
+
+- **Preguntar antes de actuar**: confirma cambios de archivos, comandos y control del PC.
+- **Aceptar ediciones**: crea y edita archivos sin preguntar; confirma comandos, borrados y control del PC.
+- **Sin preguntar nada**: hace todo directamente.
+- **Permitir siempre en este chat**: no vuelve a preguntar en esa conversación (se guarda con ella y se puede desactivar en el mismo selector).
+
+Leer, buscar y navegar nunca piden confirmación. En el diálogo: `Ctrl+Enter` aprueba, `Ctrl+Shift+Enter` permite siempre en el chat y `Esc` deniega. Claude Code sigue el mismo modo.
+
+### Tokens y costo
+
+Cada respuesta muestra la entrada y salida **sumando todas las llamadas al modelo** (pasos de herramientas incluidos), la caché y el **costo total (entrada + salida)**, con el desglose al pasar el ratón: real para DeepSeek (precios de hora punta/valle), estimado para Claude API y, con Claude Code, el costo del turno (con suscripción se indica como equivalente en API). La cabecera muestra el total de la conversación.
 
 ### Conversaciones
 
@@ -55,6 +82,7 @@ npm run build    # genera el instalador de Windows en release/
 | `Ctrl+Shift+M` | Alternar DeepSeek / Claude |
 | `Ctrl+,` | Configuración |
 | `Esc` | Detener la respuesta |
+| `Ctrl+Alt+Q` | Detener el control del PC (desde cualquier ventana) |
 | `F12` | Herramientas de desarrollo |
 
 ## Estructura
@@ -66,8 +94,14 @@ electron/
   ipcHandlers.js     canales IPC, enrutado de proveedores y aprobaciones
   store.js           ajustes validados (electron-store)
   conversations.js   almacenamiento por archivo + migración
-  tools.js           herramientas de archivos para DeepSeek / Claude API
-  fileTools.js       operaciones de archivos encerradas en la carpeta
+  tools.js           herramientas para DeepSeek / Claude API (definición, permisos, ejecución)
+  fileTools.js       operaciones de archivos en todo el equipo (paginadas)
+  shell.js           comandos de PowerShell y procesos en segundo plano
+  web.js             búsqueda, lectura de páginas y documentos (API de DeepSeek)
+  computer.js        control del PC: capturas, aviso flotante, Ctrl+Alt+Q
+  computerHelper.ps1 ratón y teclado nativos (SendInput) vía PowerShell
+  providers/turns.js continuar respuestas interrumpidas y autoguardado
+  transcripts.js     transcripción exacta de cada respuesta (memoria de herramientas)
   history.js         historial compartido y prompt de sistema
   providers/         deepseek.js, anthropic.js (SDK oficial), claudeCli.js
 src/

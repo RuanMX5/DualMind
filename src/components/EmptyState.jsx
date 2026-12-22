@@ -77,7 +77,7 @@ export function EmptyState({ status, projectFolder, onPickFolder, onSuggestion, 
           className="mt-5 flex items-center gap-2 text-[12.5px] text-ink-500 transition-colors hover:text-ink-300"
         >
           <IconFolder size={14} />
-          Elige una carpeta de proyecto para que puedan leer y editar tus archivos
+          Elige la carpeta de tu proyecto para que trabajen en ella (también pueden usar cualquier ruta del PC)
         </button>
       )}
     </div>

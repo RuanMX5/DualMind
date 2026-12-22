@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   applyEvent,
+  canContinue,
   deriveTitle,
   finalizeMessage,
   findResume,
@@ -11,10 +12,26 @@ import {
 } from '../lib/chat.js';
 
 const FLUSH_MS = 32;
+const AUTOSAVE_MS = 30000;
+const NO_SPEND = { cost: 0, input: 0, output: 0 };
+
+// Lo gastado en respuestas que se descartan (editar o regenerar) sigue contando
+// en el total de la conversación.
+function addSpend(spent, removed) {
+  const out = { ...NO_SPEND, ...spent };
+  for (const m of removed) {
+    if (!m.usage) continue;
+    out.input += m.usage.inputTokens || 0;
+    out.output += m.usage.outputTokens || 0;
+    if (m.billing !== 'subscription') out.cost += m.usage.costUsd || 0;
+  }
+  return out;
+}
 
 export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
   const [messages, setMessages] = useState([]);
-  const [meta, setMeta] = useState({ projectFolder: null, title: '', customTitle: false, exists: false });
+  // allowAll: "Permitir siempre en este chat" (no pedir confirmaciones aquí).
+  const [meta, setMeta] = useState({ projectFolder: null, title: '', customTitle: false, exists: false, allowAll: false, discarded: null });
   const [loading, setLoading] = useState(true);
   const [streaming, setStreaming] = useState(null); // { requestId, provider }
   const [loadedId, setLoadedId] = useState(null); // conversación cuyos mensajes están cargados
@@ -34,9 +51,13 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
   // ----- Guardado -----
   const persistTo = useCallback(async (id, msgs, m) => {
     if (!id) return;
-    const clean = msgs.filter((x) => !x.pending);
+    // Una respuesta en curso se guarda como interrumpida: si la app se cierra
+    // de golpe se podrá continuar.
+    const clean = msgs
+      .filter((x) => !x.pending || x.blocks?.length)
+      .map((x) => (x.pending ? finalizeMessage({ ...x, stopped: true }) : x));
     if (clean.length === 0 && !m.exists) return;
-    const patch = { id, messages: clean, projectFolder: m.projectFolder || null };
+    const patch = { id, messages: clean, projectFolder: m.projectFolder || null, allowAll: !!m.allowAll, discarded: m.discarded || null };
     patch.title = m.customTitle && m.title ? m.title : deriveTitle(clean);
     if (m.customTitle) patch.customTitle = true;
     try {
@@ -86,11 +107,13 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
             title: conv.title || '',
             customTitle: !!conv.customTitle,
             exists: true,
+            allowAll: !!conv.allowAll,
+            discarded: conv.discarded || null,
           });
         } else {
           messagesRef.current = [];
           setMessages([]);
-          setMeta({ projectFolder: callbacks.current.defaultFolder || null, title: '', customTitle: false, exists: false });
+          setMeta({ projectFolder: callbacks.current.defaultFolder || null, title: '', customTitle: false, exists: false, allowAll: false, discarded: null });
         }
       })
       .catch((err) => {
@@ -151,7 +174,47 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
     });
   }, [flush, finish]);
 
+  // Autoguardado durante las respuestas largas.
+  useEffect(() => {
+    if (!streaming) return undefined;
+    const t = setInterval(() => {
+      if (streamRef.current?.conversationId === convIdRef.current) persist(messagesRef.current);
+    }, AUTOSAVE_MS);
+    return () => clearInterval(t);
+  }, [streaming, persist]);
+
   // ----- Acciones -----
+  // Lanza la petición. shown: mensajes en pantalla (el último es la respuesta
+  // en curso); history: lo que se envía al modelo.
+  const launch = useCallback(
+    async ({ shown, history, provider, resume, continueTurn = false }) => {
+      const assistant = shown[shown.length - 1];
+      const requestId = genId('req');
+      streamRef.current = { requestId, assistantId: assistant.id, conversationId: convIdRef.current };
+      queueRef.current = [];
+      setStreaming({ requestId, provider });
+      commit(shown);
+      try {
+        await window.api.sendMessage({
+          requestId,
+          provider,
+          messages: slimForSend(history),
+          projectFolder: metaRef.current.projectFolder || null,
+          resume,
+          conversationId: convIdRef.current,
+          assistantId: assistant.id,
+          allowAll: !!metaRef.current.allowAll,
+          continueTurn,
+        });
+      } catch (err) {
+        if (streamRef.current?.requestId !== requestId) return;
+        queueRef.current.push({ type: 'error', message: err.message || String(err), code: 'IPC' });
+        finish();
+      }
+    },
+    [commit, finish]
+  );
+
   const send = useCallback(
     async ({ text, attachments = [], provider, editIndex = null }) => {
       if (streamRef.current) return false;
@@ -163,6 +226,11 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
         editIndex !== null && editIndex >= 0
           ? invalidateSessions(current.slice(0, editIndex), current.slice(editIndex))
           : current;
+      if (editIndex !== null && editIndex >= 0) {
+        const discarded = addSpend(metaRef.current.discarded, current.slice(editIndex));
+        metaRef.current = { ...metaRef.current, discarded };
+        setMeta((prev) => ({ ...prev, discarded }));
+      }
       const userMsg = {
         id: genId(),
         role: 'user',
@@ -180,28 +248,32 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
         createdAt: Date.now(),
       };
       const history = [...base, userMsg];
-      const requestId = genId('req');
-      streamRef.current = { requestId, assistantId: assistant.id, conversationId: convIdRef.current };
-      queueRef.current = [];
-      setStreaming({ requestId, provider });
-      commit([...history, assistant]);
-
-      try {
-        await window.api.sendMessage({
-          requestId,
-          provider,
-          messages: slimForSend(history),
-          projectFolder: metaRef.current.projectFolder || null,
-          resume: provider === 'claude' ? findResume(history) : null,
-        });
-      } catch (err) {
-        queueRef.current.push({ type: 'error', message: err.message || String(err), code: 'IPC' });
-        finish();
-      }
+      launch({ shown: [...history, assistant], history, provider, resume: provider === 'claude' ? findResume(history) : null });
       return true;
     },
-    [commit, finish]
+    [launch]
   );
+
+  // Sigue una respuesta interrumpida (error, saldo agotado, detenida o cierre
+  // de la app) desde el último paso completado, sin repetir lo ya hecho.
+  const continueLast = useCallback(() => {
+    if (streamRef.current) return false;
+    const msgs = messagesRef.current;
+    const last = msgs[msgs.length - 1];
+    if (!canContinue(last)) return false;
+    const { error, stopped, ...rest } = last;
+    const provider = last.model === 'claude' ? 'claude' : 'deepseek';
+    // findResume mira hasta el penúltimo mensaje: aquí interesa incluir el último.
+    const resume = provider === 'claude' ? findResume([...msgs, null]) : null;
+    launch({
+      shown: [...msgs.slice(0, -1), { ...rest, pending: true, usageBase: last.usage }],
+      history: msgs,
+      provider,
+      resume,
+      continueTurn: true,
+    });
+    return true;
+  }, [launch]);
 
   const regenerate = useCallback(
     (provider) => {
@@ -230,6 +302,24 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
     }
   }, []);
 
+  // "Permitir siempre en este chat": se aplica al instante a la respuesta en
+  // curso y se guarda con la conversación.
+  const setAllowAll = useCallback(async (value) => {
+    const id = convIdRef.current;
+    setMeta((prev) => ({ ...prev, allowAll: !!value }));
+    metaRef.current = { ...metaRef.current, allowAll: !!value };
+    if (!id) return;
+    window.api.setAllowAll(id, !!value);
+    if (metaRef.current.exists) {
+      try {
+        const summary = await window.api.saveConversation({ id, allowAll: !!value });
+        callbacks.current.onSaved?.(summary);
+      } catch (err) {
+        callbacks.current.onError?.(`No se pudo guardar el permiso: ${err.message}`);
+      }
+    }
+  }, []);
+
   const markRenamed = useCallback((title) => {
     setMeta((prev) => ({ ...prev, title, customTitle: true }));
     metaRef.current = { ...metaRef.current, title, customTitle: true };
@@ -244,8 +334,10 @@ export function useChat({ conversationId, defaultFolder, onSaved, onError }) {
     isStreaming: !!streaming,
     send,
     regenerate,
+    continueLast,
     stop,
     setProjectFolder,
+    setAllowAll,
     markRenamed,
   };
 }

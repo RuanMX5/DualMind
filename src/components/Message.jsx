@@ -4,7 +4,7 @@ import { Markdown, useCopy } from './Markdown.jsx';
 import { ThinkingBlock, ToolCard } from './Blocks.jsx';
 import { Dropdown, ProviderDot } from './ui.jsx';
 import { formatCost, formatTokens, prettyModel } from '../lib/models.js';
-import { messageText } from '../lib/chat.js';
+import { canContinue, messageText } from '../lib/chat.js';
 import {
   IconAlert,
   IconCheck,
@@ -144,7 +144,7 @@ const ERROR_HINTS = {
   CLI_AUTH: 'settings',
 };
 
-function ErrorCard({ error, onRetry, onOpenSettings, canRetry }) {
+function ErrorCard({ error, onRetry, onContinue, onOpenSettings, canRetry }) {
   const showSettings = ERROR_HINTS[error.code] || /api key|clave|autentic|401|no se encontr[oó] el ejecutable/i.test(error.message || '');
   return (
     <div className="my-2 rounded-xl border border-red-500/20 bg-red-500/[0.06] px-4 py-3">
@@ -152,10 +152,19 @@ function ErrorCard({ error, onRetry, onOpenSettings, canRetry }) {
         <IconAlert size={16} className="mt-0.5 flex-shrink-0 text-red-400" />
         <div className="min-w-0 flex-1">
           <div className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed text-red-200">{error.message}</div>
-          <div className="mt-2.5 flex gap-2">
+          <div className="mt-2.5 flex flex-wrap gap-2">
+            {canRetry && onContinue && (
+              <button className="btn-secondary px-2.5 py-1 text-[12.5px]" onClick={onContinue} title="Sigue desde el último paso completado, sin repetir lo ya hecho">
+                <IconChevronDown size={13} className="-rotate-90" /> Continuar donde se quedó
+              </button>
+            )}
             {canRetry && (
-              <button className="btn-secondary px-2.5 py-1 text-[12.5px]" onClick={onRetry}>
-                <IconRefresh size={13} /> Reintentar
+              <button
+                className={`${onContinue ? 'btn-ghost' : 'btn-secondary'} px-2.5 py-1 text-[12.5px]`}
+                onClick={onRetry}
+                title={onContinue ? 'Descarta lo hecho y vuelve a enviar el mensaje' : undefined}
+              >
+                <IconRefresh size={13} /> {onContinue ? 'Empezar de cero' : 'Reintentar'}
               </button>
             )}
             {showSettings && (
@@ -172,23 +181,55 @@ function ErrorCard({ error, onRetry, onOpenSettings, canRetry }) {
 
 function Notice({ notice }) {
   const warn = notice.level === 'warning';
+  const time = notice.at ? new Date(notice.at).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' }) : null;
   return (
     <div className={`my-1.5 flex items-start gap-2 text-[12.5px] ${warn ? 'text-amber-300/90' : 'text-ink-400'}`}>
       {warn ? <IconAlert size={13} className="mt-0.5 flex-shrink-0" /> : <IconInfo size={13} className="mt-0.5 flex-shrink-0" />}
-      <span>{notice.text}</span>
+      <span>
+        {time && <span className="mr-1.5 tabular-nums text-ink-500">{time}</span>}
+        {notice.text}
+      </span>
     </div>
   );
 }
 
-function UsageInfo({ usage }) {
+// Consumo real de la respuesta: suma de todas las llamadas al modelo.
+function UsageInfo({ usage, billing, live }) {
   if (!usage) return null;
+  const subscription = billing === 'subscription';
   const cost = formatCost(usage.costUsd);
-  const parts = [`${formatTokens(usage.inputTokens)} entrada`, `${formatTokens(usage.outputTokens)} salida`];
-  if (usage.cacheRead) parts.push(`${formatTokens(usage.cacheRead)} de caché`);
+  const lines = [
+    `Entrada: ${(usage.inputTokens || 0).toLocaleString('es')} tokens` +
+      (usage.cacheRead ? ` (${(usage.cacheRead || 0).toLocaleString('es')} leídos de caché)` : '') +
+      (usage.cacheCreation ? ` (${usage.cacheCreation.toLocaleString('es')} guardados en caché)` : ''),
+    `Salida: ${(usage.outputTokens || 0).toLocaleString('es')} tokens` +
+      (usage.reasoningTokens ? ` (${usage.reasoningTokens.toLocaleString('es')} de razonamiento)` : ''),
+  ];
+  if (usage.rounds) lines.push(`Llamadas al modelo: ${usage.rounds}`);
+  if (usage.contextTokens && usage.contextWindow) {
+    lines.push(`Contexto al terminar: ${formatTokens(usage.contextTokens)} de ${formatTokens(usage.contextWindow)}`);
+  }
+  if (typeof usage.costInputUsd === 'number' && typeof usage.costOutputUsd === 'number') {
+    lines.push(`Costo de la entrada: $${usage.costInputUsd.toFixed(4)}`, `Costo de la salida: $${usage.costOutputUsd.toFixed(4)}`);
+  }
+  if (cost) {
+    lines.push(
+      `${subscription ? 'Equivalente en precios de API (incluido en tu suscripción)' : usage.costEstimated ? 'Costo total estimado' : 'Costo total'}: $${usage.costUsd.toFixed(4)}` +
+        (usage.toolCostUsd ? ` (búsquedas/lecturas web: $${usage.toolCostUsd.toFixed(4)})` : '')
+    );
+  }
+  if (usage.usagePartial) lines.push('No incluye llamadas que se cortaron a medias: el proveedor no informa su consumo.');
+  if (typeof usage.sessionCostUsd === 'number') lines.push(`Total de la sesión de Claude Code: $${usage.sessionCostUsd.toFixed(4)}`);
   return (
-    <span className="ml-1 text-[11.5px] text-ink-600" title={parts.join(' · ') + (usage.costEstimated ? ' · coste estimado' : '')}>
-      {formatTokens((usage.inputTokens || 0) + (usage.outputTokens || 0))} tokens
-      {cost && ` · ${usage.costEstimated ? '~' : ''}${cost}`}
+    <span className="ml-1 cursor-default text-[11.5px] text-ink-500" title={lines.join('\n')}>
+      {cost && (
+        <span className="mr-1.5 rounded-md bg-white/[0.06] px-1.5 py-0.5 font-medium tabular-nums text-ink-200">
+          {live ? 'Costo hasta ahora' : 'Costo'}: {subscription ? 'equiv. ' : usage.costEstimated ? '~' : ''}
+          {cost}
+        </span>
+      )}
+      {formatTokens(usage.inputTokens)} ↑ · {formatTokens(usage.outputTokens)} ↓
+      {usage.rounds > 1 && ` · ${usage.rounds} pasos`}
     </span>
   );
 }
@@ -227,14 +268,18 @@ export const AssistantMessage = memo(function AssistantMessage({
   isLast,
   projectFolder,
   onRegenerate,
+  onContinue,
   onOpenSettings,
   busy,
 }) {
   const [copied, copy] = useCopy();
   const blocks = message.blocks || [];
-  const hasVisible = blocks.some((b) => b.type === 'tool_use' || (b.text || '').trim());
+  const hasVisible = blocks.some((b) => b.type === 'tool_use' || b.type === 'notice' || (b.text || '').trim());
   const lastBlock = blocks[blocks.length - 1];
   const text = messageText(message);
+  const resumable = isLast && !busy && canContinue(message);
+  // Las versiones anteriores repetían este aviso al final de cada respuesta.
+  const oldNotices = (message.notices || []).filter((n) => !/^Contexto casi lleno: se liberó/.test(n.text || ''));
 
   return (
     <div className="group">
@@ -246,11 +291,12 @@ export const AssistantMessage = memo(function AssistantMessage({
           }
           if (b.type === 'tool_use') return <ToolCard key={b.toolUseId || i} block={b} projectFolder={projectFolder} />;
           if (!(b.text || '').trim()) return null;
+          if (b.type === 'notice') return <Notice key={i} notice={b} />;
           return <Markdown key={i} text={b.text} />;
         })}
         {!blocks.length && !streaming && message.content && <Markdown text={message.content} />}
-        {streaming && !hasVisible && <TypingDots />}
-        {(message.notices || []).map((n, i) => (
+        {streaming && (!hasVisible || lastBlock?.type === 'notice') && <TypingDots />}
+        {oldNotices.map((n, i) => (
           <Notice key={i} notice={n} />
         ))}
         {message.error && (
@@ -258,13 +304,26 @@ export const AssistantMessage = memo(function AssistantMessage({
             error={message.error}
             canRetry={isLast && !busy}
             onRetry={() => onRegenerate(message.model)}
+            onContinue={resumable ? onContinue : null}
             onOpenSettings={onOpenSettings}
           />
         )}
         {message.stopped && !message.error && (
-          <div className="mt-2 text-[12px] italic text-ink-500">Respuesta detenida.</div>
+          <div className="mt-2 flex items-center gap-2 text-[12px] text-ink-500">
+            <span className="italic">Respuesta detenida.</span>
+            {resumable && (
+              <button className="btn-secondary px-2.5 py-1 text-[12.5px]" onClick={onContinue} title="Sigue desde el último paso completado, sin repetir lo ya hecho">
+                <IconChevronDown size={13} className="-rotate-90" /> Continuar donde se quedó
+              </button>
+            )}
+          </div>
         )}
       </div>
+      {streaming && message.usage && (
+        <div className="mt-1.5">
+          <UsageInfo usage={message.usage} billing={message.billing} live />
+        </div>
+      )}
       {!streaming && (
         <div className={`mt-1.5 flex items-center gap-0.5 transition-opacity ${isLast ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'}`}>
           {text && (
@@ -284,7 +343,7 @@ export const AssistantMessage = memo(function AssistantMessage({
             >
               {({ close }) => (
                 <>
-                  <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-500">Regenerar con</div>
+                  <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-ink-500">Regenerar desde cero con</div>
                   {['deepseek', 'claude'].map((p) => (
                     <button
                       key={p}
@@ -303,7 +362,7 @@ export const AssistantMessage = memo(function AssistantMessage({
               )}
             </Dropdown>
           )}
-          <UsageInfo usage={message.usage} />
+          <UsageInfo usage={message.usage} billing={message.billing} />
         </div>
       )}
     </div>

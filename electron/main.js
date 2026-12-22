@@ -1,5 +1,5 @@
 // Punto de entrada de Electron: ventana principal, seguridad y handlers IPC.
-const { app, BrowserWindow, shell, Menu, nativeTheme } = require('electron');
+const { app, BrowserWindow, shell, Menu, nativeTheme, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
@@ -9,7 +9,7 @@ if (process.env.DUALMIND_USER_DATA) app.setPath('userData', path.resolve(process
 
 const store = require('./store');
 const conversations = require('./conversations');
-const { registerIpcHandlers, abortAll } = require('./ipcHandlers');
+const { registerIpcHandlers, abortAll, shutdownAll } = require('./ipcHandlers');
 
 // `electron . --dist` carga el build de producción sin empaquetar la app.
 const useDevServer = !app.isPackaged && !process.argv.includes('--dist');
@@ -101,7 +101,10 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', abortAll);
+// Al salir se cancelan las respuestas, se detienen los procesos lanzados en
+// segundo plano y se cierra el control del PC.
+app.on('before-quit', shutdownAll);
+app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
 });

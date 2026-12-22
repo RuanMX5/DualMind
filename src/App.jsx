@@ -11,6 +11,7 @@ import { SettingsPanel } from './components/SettingsPanel.jsx';
 import { ApprovalModal } from './components/ApprovalModal.jsx';
 import { ConfirmDialog, Dropdown, ToastProvider, useToast } from './components/ui.jsx';
 import { genId, slimForSend } from './lib/chat.js';
+import { formatCost, formatTokens } from './lib/models.js';
 import {
   IconCompress,
   IconDownload,
@@ -108,6 +109,43 @@ function FolderChip({ folder, onPick, onClear }) {
   );
 }
 
+// Consumo acumulado de la conversación (suma de todas las respuestas).
+// discarded: lo gastado en respuestas que se editaron o regeneraron.
+function conversationTotals(messages, discarded) {
+  let input = discarded?.input || 0;
+  let output = discarded?.output || 0;
+  let cost = discarded?.cost || 0;
+  let subscriptionCost = 0;
+  let priced = 0;
+  let count = 0;
+  for (const m of messages) {
+    const u = m.role === 'assistant' ? m.usage : null;
+    if (!u) continue;
+    count++;
+    input += u.inputTokens || 0;
+    output += u.outputTokens || 0;
+    if (typeof u.costUsd === 'number') {
+      priced++;
+      if (m.billing === 'subscription') subscriptionCost += u.costUsd;
+      else cost += u.costUsd;
+    }
+  }
+  if (!count && !cost) return null;
+  const title = [
+    `Total de esta conversación (${count} respuesta${count === 1 ? '' : 's'}):`,
+    `Entrada: ${input.toLocaleString('es')} tokens`,
+    `Salida: ${output.toLocaleString('es')} tokens`,
+    cost ? `Costo de API: $${cost.toFixed(4)}` : null,
+    discarded?.cost ? `(incluye $${discarded.cost.toFixed(4)} de respuestas descartadas al editar o regenerar)` : null,
+    subscriptionCost ? `Claude Code con suscripción (equivalente en API): $${subscriptionCost.toFixed(4)}` : null,
+    priced < count ? 'Algunas respuestas no tienen costo conocido.' : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+  const label = `${formatTokens(input + output)} tokens${cost ? ` · ${formatCost(cost)}` : ''}`;
+  return { label, title };
+}
+
 function AppInner() {
   const toast = useToast();
   const { settings, update } = useSettings();
@@ -167,10 +205,16 @@ function AppInner() {
     };
   }, []);
 
-  const resolveApproval = useCallback((id, decision) => {
-    setApprovals((q) => q.filter((r) => r.id !== id));
-    window.api.resolveApproval(id, decision);
-  }, []);
+  const setAllowAll = chat.setAllowAll;
+  const resolveApproval = useCallback(
+    (id, decision) => {
+      setApprovals((q) => q.filter((r) => r.id !== id));
+      window.api.resolveApproval(id, decision);
+      // "Permitir siempre en este chat" queda guardado en la conversación.
+      if (decision?.approved && decision?.always) setAllowAll(true);
+    },
+    [setAllowAll]
+  );
 
   const openSettings = useCallback((tab = 'general') => setSettingsState({ open: true, tab }), []);
 
@@ -206,6 +250,12 @@ function AppInner() {
     },
     [chat]
   );
+
+  const onContinue = useCallback(() => {
+    const last = chat.messages[chat.messages.length - 1];
+    if (last?.model) setProvider(last.model);
+    chat.continueLast();
+  }, [chat]);
 
   const pickFolder = useCallback(async () => {
     const folder = await window.api.pickFolder(chat.meta.projectFolder);
@@ -335,6 +385,7 @@ function AppInner() {
   }
 
   const lastUsage = [...chat.messages].reverse().find((m) => m.role === 'assistant' && m.usage)?.usage;
+  const totals = conversationTotals(chat.messages, chat.meta.discarded);
   const isEmpty = !chat.loading && chat.messages.length === 0;
   const title = chat.meta.title || 'Nueva conversación';
 
@@ -396,6 +447,11 @@ function AppInner() {
             </button>
           )}
           <div className="ml-1 flex items-center gap-1">
+            {totals && (
+              <span className="no-drag cursor-default rounded-md px-1.5 py-0.5 text-[11.5px] text-ink-500" title={totals.title}>
+                {totals.label}
+              </span>
+            )}
             <FolderChip folder={chat.meta.projectFolder} onPick={pickFolder} onClear={() => chat.setProjectFolder(null)} />
             {chat.messages.length > 0 && (
               <div className="no-drag">
@@ -478,6 +534,7 @@ function AppInner() {
             projectFolder={chat.meta.projectFolder}
             onEdit={onEdit}
             onRegenerate={onRegenerate}
+            onContinue={onContinue}
             onOpenSettings={() => openSettings(provider === 'claude' ? 'claude' : 'deepseek')}
           />
         )}
@@ -495,6 +552,8 @@ function AppInner() {
           usage={lastUsage}
           onOpenSettings={openSettings}
           onError={notifyError}
+          allowAll={chat.meta.allowAll}
+          onAllowAllChange={chat.setAllowAll}
         />
       </main>
 

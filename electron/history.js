@@ -22,11 +22,11 @@ function toolActions(msg) {
     .filter((b) => b && b.type === 'tool_use')
     .map((b) => {
       const input = b.input || {};
-      const target = input.file_path || input.relative_path || input.path || input.command || input.pattern || input.url || '';
+      const target = input.file_path || input.relative_path || input.path || input.source || input.command || input.pattern || input.query || input.url || input.action || '';
       const status = b.isError ? ' (error)' : b.meta?.rejected ? ' (rechazado por el usuario)' : '';
       return `${b.toolName}${target ? ' ' + String(target).slice(0, 160) : ''}${status}`;
     })
-    .slice(-15);
+    .slice(-30);
 }
 
 // Mensajes de la UI -> [{ role, text, model?, attachments? }] sin vacíos y sin
@@ -108,7 +108,9 @@ function today() {
 }
 
 // Prompt de sistema para DeepSeek y Claude (API).
-function systemPrompt({ provider, projectFolder }) {
+// tools: nombres de las herramientas disponibles ([] = sin herramientas).
+function systemPrompt({ provider, projectFolder, cwd, tools = [], vision = true, shellLabel = '' }) {
+  const has = (n) => tools.includes(n);
   const lines = [];
   if (provider === 'deepseek') {
     lines.push('Eres DeepSeek, un asistente de IA creado por DeepSeek. Si te preguntan qué modelo eres, responde con sinceridad que eres DeepSeek.');
@@ -120,13 +122,55 @@ function systemPrompt({ provider, projectFolder }) {
     'Responde en el idioma del usuario. Usa Markdown y bloques de código con el lenguaje indicado.',
     `Fecha actual: ${today()}.`
   );
-  if (projectFolder) {
-    lines.push(
-      `Carpeta del proyecto: ${projectFolder}`,
-      'Tienes herramientas para explorar y cambiar archivos dentro de esa carpeta (rutas relativas). Lee un archivo antes de modificarlo y usa edit_file para cambios puntuales. Crear, editar, reescribir y borrar archivos pide confirmación al usuario; si rechaza una acción, no insistas.'
+  if (!vision) lines.push('Este modelo no puede ver imágenes. Si el usuario necesita analizar una imagen o la pantalla, sugiérele cambiar a DeepSeek Flash o a Claude.');
+  if (tools.length === 0) return lines.join('\n\n');
+
+  const env = [
+    '## Entorno',
+    `- Sistema: ${process.platform === 'win32' ? 'Windows' : process.platform} (${process.arch}). Carpeta del usuario: ${require('os').homedir()}`,
+    projectFolder
+      ? `- Carpeta del proyecto (carpeta de trabajo): ${projectFolder}`
+      : `- No hay carpeta de proyecto elegida; la carpeta de trabajo es ${cwd}. Si el usuario habla de "su proyecto", pregúntale la ruta o búscala.`,
+    '- Tienes acceso a todo el equipo: las rutas relativas parten de la carpeta de trabajo y puedes usar rutas absolutas de cualquier unidad.',
+  ];
+  if (has('run_command')) {
+    env.push(
+      `- run_command usa ${shellLabel || 'PowerShell'}.${/5\.1/.test(shellLabel) ? ' En Windows PowerShell 5.1 no existen && ni ||: encadena con ";" o usa "if ($?) { ... }".' : ''} Python, git, npm y demás se llaman como en una terminal normal.`
     );
-  } else {
-    lines.push('No hay carpeta de proyecto seleccionada, así que no tienes acceso a archivos. Si el usuario lo necesita, indícale que elija una carpeta con el botón de carpeta de la barra superior.');
+  }
+  lines.push(env.join('\n'));
+
+  const work = [
+    '## Cómo trabajar',
+    '- Trabaja de forma autónoma hasta terminar la tarea: no hay límite de pasos. Explora (glob, grep, list_directory), lee lo necesario, haz los cambios y verifica el resultado.',
+    '- Lee un archivo antes de editarlo. Usa edit_file para cambios puntuales y write_file para archivos nuevos o reescrituras completas.',
+    '- Los resultados grandes llegan por partes: sigue con offset cuando lo necesites.',
+  ];
+  if (has('run_command')) {
+    work.push(
+      '- Ejecuta tú mismo lo necesario (instalar dependencias, compilar, ejecutar scripts y tests, lanzar el programa) en lugar de pedírselo al usuario, y revisa la salida.',
+      '- Para servidores, juegos o procesos que no terminan solos usa run_command con background=true y después process (output, wait, stop).'
+    );
+  }
+  if (has('web_search')) work.push('- Usa web_search y web_fetch para documentación, errores desconocidos o información reciente.');
+  if (has('read_document')) work.push('- Para PDF, Word, Excel o PowerPoint usa read_document.');
+  work.push(
+    '- Algunas acciones pueden requerir la aprobación del usuario. Si rechaza una, no insistas: pregúntale cómo quiere seguir.',
+    '- Al terminar, resume brevemente qué hiciste, cómo lo verificaste y qué queda pendiente.'
+  );
+  lines.push(work.join('\n'));
+
+  if (has('computer')) {
+    lines.push(
+      [
+        '## Control del PC (herramienta computer)',
+        '- Prefiere comandos y archivos cuando basten. Usa computer cuando necesites ver o manejar una interfaz gráfica (probar un juego o una app, usar programas sin línea de comandos).',
+        '- Empieza con action="screenshot". Las coordenadas son píxeles de la última captura y tras cada acción recibes una captura nueva: compruébala antes de seguir.',
+        '- Para abrir programas puedes usar run_command (Start-Process) o la interfaz; para traer una ventana al frente, focus_window (list_windows muestra las abiertas).',
+        '- Usa zoom para leer texto pequeño y wait si algo está cargando.',
+        '- DualMind se minimiza mientras controlas el PC: no interactúes con su ventana. El usuario puede detenerte en cualquier momento con Ctrl+Alt+Q.',
+      ].join('\n')
+    );
   }
   return lines.join('\n\n');
 }

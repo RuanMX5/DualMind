@@ -1,5 +1,7 @@
 # Dual Chat App — Especificación del Proyecto
 
+> **Documento histórico:** es la especificación original del proyecto. El comportamiento actual (herramientas, permisos, acceso a archivos) está en [README.md](README.md).
+
 ## Resumen ejecutivo
 
 Aplicación de escritorio para Windows 11 que permite chatear con dos modelos (DeepSeek y Claude) en una misma conversación, manteniendo el contexto entre cambios de modelo, y con capacidad de leer/crear archivos en una carpeta de proyecto seleccionada por el usuario. Modificaciones y borrados requieren confirmación explícita.

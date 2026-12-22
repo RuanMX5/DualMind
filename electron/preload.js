@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld('api', {
   // Chat
   sendMessage: (payload) => ipcRenderer.invoke('chat:send', payload),
   stopMessage: (requestId) => ipcRenderer.invoke('chat:stop', requestId),
+  setAllowAll: (conversationId, value) => ipcRenderer.invoke('chat:setAllowAll', conversationId, value),
   summarize: (payload) => ipcRenderer.invoke('chat:summarize', payload),
   onChatEvent: (cb) => subscribe('chat:event', cb),
 

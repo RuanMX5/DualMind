@@ -5,7 +5,7 @@ import { IconArrowDown } from '../lib/icons.jsx';
 
 const STICK_THRESHOLD = 80;
 
-export function ChatView({ messages, streaming, projectFolder, onEdit, onRegenerate, onOpenSettings, children }) {
+export function ChatView({ messages, streaming, projectFolder, onEdit, onRegenerate, onContinue, onOpenSettings, children }) {
   const scrollRef = useRef(null);
   const stick = useRef(true);
   const [showJump, setShowJump] = useState(false);
@@ -65,6 +65,7 @@ export function ChatView({ messages, streaming, projectFolder, onEdit, onRegener
                     busy={busy}
                     projectFolder={projectFolder}
                     onRegenerate={onRegenerate}
+                    onContinue={onContinue}
                     onOpenSettings={onOpenSettings}
                   />
                 )}

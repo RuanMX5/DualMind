@@ -151,14 +151,22 @@ function killTree(child) {
   }
 }
 
+// Modo de aprobación de DualMind -> permisos de Claude Code.
 const PERMISSION_ARGS = {
   ask: {
     mode: 'default',
     ask: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Bash', 'PowerShell'],
   },
   acceptEdits: { mode: 'acceptEdits', ask: ['Bash', 'PowerShell'] },
-  bypass: { mode: 'bypassPermissions', ask: [] },
+  auto: { mode: 'bypassPermissions', ask: [] },
 };
+
+// Tipo de acción para decidir si hay que preguntar (ver ipcHandlers).
+function approvalKind(toolName) {
+  if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(toolName)) return 'edit';
+  if (['Bash', 'PowerShell', 'BashOutput', 'KillShell', 'KillBash'].includes(toolName)) return 'command';
+  return 'other';
+}
 
 // Construye el texto del prompt según haya o no una sesión que reanudar.
 function buildPrompt(messages, resumeFrom) {
@@ -281,15 +289,18 @@ async function describeCliAction(toolName, input, cwd) {
 /**
  * Ejecuta un turno con Claude Code.
  * opts: { messages, projectFolder, resume: { sessionId, afterIndex } | null,
- *         model, permissions, customPath, onEvent, signal, requestApproval,
- *         persistSession }
+ *         model, approvalMode ('ask'|'acceptEdits'|'auto'), customPath, onEvent,
+ *         signal, requestApproval, persistSession }
+ * resume.sessionCost: coste acumulado de la sesión antes de este turno (el CLI
+ * informa el total de la sesión, no el del turno).
  */
 function runClaudeCli(opts) {
-  const { messages, projectFolder, resume, model, permissions = 'ask', customPath, onEvent, signal, requestApproval, persistSession = true } = opts;
+  const { messages, projectFolder, resume, model, approvalMode = 'ask', customPath, onEvent, signal, requestApproval, persistSession = true } = opts;
   const spec = resolveClaude(customPath);
   const prompt = buildPrompt(messages, resume);
   const cwd = projectFolder || workspaceDir();
-  const perm = PERMISSION_ARGS[permissions] || PERMISSION_ARGS.ask;
+  const permKey = PERMISSION_ARGS[approvalMode] ? approvalMode : 'ask';
+  const perm = PERMISSION_ARGS[permKey];
 
   const args = [
     ...spec.prefix,
@@ -304,7 +315,7 @@ function runClaudeCli(opts) {
     '--append-system-prompt', CLI_APPEND_PROMPT,
   ];
   if (perm.ask.length) args.push('--settings', JSON.stringify({ permissions: { ask: perm.ask } }));
-  if (permissions === 'bypass') args.push('--dangerously-skip-permissions');
+  if (permKey === 'auto') args.push('--dangerously-skip-permissions');
   if (model) args.push('--model', model);
   if (resume?.sessionId) args.push('--resume', resume.sessionId);
   if (!persistSession) args.push('--no-session-persistence');
@@ -327,6 +338,7 @@ function runClaudeCli(opts) {
     let sessionId = resume?.sessionId || null;
     let lastStartUsage = null;
     let modelId = null;
+    let billing = null; // 'subscription' | 'api'
     let sawPartial = false;
     let inactivity = null;
     let killTimer = null;
@@ -369,6 +381,7 @@ function runClaudeCli(opts) {
         const extra = await describeCliAction(req.tool_name, req.input || {}, cwd);
         approved = await requestApproval({
           source: 'claude-cli',
+          kind: approvalKind(req.tool_name),
           toolName: req.tool_name,
           title: extra.title || req.display_name || req.tool_name,
           description: req.description,
@@ -406,7 +419,9 @@ function runClaudeCli(opts) {
               onEvent({ type: 'session', sessionId, cwd });
             }
             modelId = ev.model || modelId;
-            onEvent({ type: 'meta', provider: 'claude', route: 'cli', modelId });
+            // apiKeySource "none" = sesión iniciada con la suscripción (Pro/Max).
+            if (ev.apiKeySource) billing = ev.apiKeySource === 'none' ? 'subscription' : 'api';
+            onEvent({ type: 'meta', provider: 'claude', route: 'cli', modelId, billing });
           }
           break;
         case 'stream_event': {
@@ -416,7 +431,7 @@ function runClaudeCli(opts) {
             lastStartUsage = se.message?.usage || lastStartUsage;
             if (se.message?.model && se.message.model !== modelId) {
               modelId = se.message.model;
-              onEvent({ type: 'meta', provider: 'claude', route: 'cli', modelId });
+              onEvent({ type: 'meta', provider: 'claude', route: 'cli', modelId, billing });
             }
           } else if (se.type === 'content_block_start') {
             const b = se.content_block || {};
@@ -471,19 +486,31 @@ function runClaudeCli(opts) {
           break;
         case 'result': {
           gotResult = true;
+          // ev.usage es el uso de este turno (todas las llamadas al modelo);
+          // total_cost_usd es el acumulado de la sesión: el coste del turno es
+          // la diferencia con el acumulado anterior.
           const u = ev.usage || {};
           const su = lastStartUsage || {};
           const context = (su.input_tokens || 0) + (su.cache_read_input_tokens || 0) + (su.cache_creation_input_tokens || 0);
           const mu = ev.modelUsage && modelId ? ev.modelUsage[modelId] || Object.values(ev.modelUsage)[0] : null;
+          const sessionCost = typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : undefined;
+          let turnCost;
+          if (sessionCost !== undefined) {
+            if (!resume?.sessionId) turnCost = sessionCost;
+            else if (typeof resume.sessionCost === 'number' && sessionCost >= resume.sessionCost) turnCost = sessionCost - resume.sessionCost;
+          }
           onEvent({
             type: 'usage',
-            inputTokens: context,
+            inputTokens: (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0),
             outputTokens: u.output_tokens || 0,
             cacheRead: u.cache_read_input_tokens || 0,
             cacheCreation: u.cache_creation_input_tokens || 0,
             contextTokens: context + (su.output_tokens || 0),
             contextWindow: mu?.contextWindow || 1000000,
-            costUsd: typeof ev.total_cost_usd === 'number' ? ev.total_cost_usd : undefined,
+            costUsd: turnCost,
+            sessionCostUsd: sessionCost,
+            rounds: typeof ev.num_turns === 'number' ? ev.num_turns : undefined,
+            billing,
             modelId,
           });
           if (ev.is_error || (ev.subtype && ev.subtype !== 'success')) {
@@ -503,6 +530,8 @@ function runClaudeCli(opts) {
       }
     }
 
+    child.stdout.setEncoding('utf8'); // no parte los acentos entre paquetes
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', (chunk) => {
       armInactivity();
       stdoutBuf += chunk.toString('utf-8');

@@ -1,11 +1,11 @@
 // Panel de configuración con pestañas.
 import { useEffect, useState } from 'react';
-import { Modal, ProviderDot, Segmented } from './ui.jsx';
+import { Modal, ProviderDot, Segmented, Toggle } from './ui.jsx';
 import {
   CLAUDE_API_MODELS,
   CLAUDE_CLI_MODELS,
   CLAUDE_EFFORTS,
-  CLAUDE_PERMISSIONS,
+  APPROVAL_MODES,
   DEEPSEEK_MODELS,
   DEEPSEEK_THINKING,
   claudeRoute,
@@ -16,6 +16,7 @@ const TABS = [
   { id: 'general', label: 'General' },
   { id: 'deepseek', label: 'DeepSeek' },
   { id: 'claude', label: 'Claude' },
+  { id: 'tools', label: 'Herramientas' },
   { id: 'about', label: 'Acerca de' },
 ];
 
@@ -174,7 +175,7 @@ function GeneralTab({ settings, update, info }) {
       </Section>
       <Section
         title="Carpeta de proyecto por defecto"
-        description="Las conversaciones nuevas empiezan con esta carpeta. Los modelos solo pueden leer y modificar archivos dentro de ella, y siempre te piden permiso antes de cambiar algo."
+        description="Las conversaciones nuevas empiezan con esta carpeta: es la carpeta de trabajo (donde se ejecutan los comandos y desde la que se resuelven las rutas relativas). Los modelos pueden trabajar con archivos de todo el equipo; los permisos se configuran en Herramientas."
       >
         <div className="flex gap-2">
           <div className="input flex min-w-0 flex-1 items-center gap-2 text-ink-300">
@@ -202,6 +203,84 @@ function GeneralTab({ settings, update, info }) {
           <IconFolderOpen size={14} /> Abrir carpeta de datos
         </button>
       </Section>
+    </>
+  );
+}
+
+function ToggleRow({ title, desc, checked, onChange }) {
+  return (
+    <div className="flex items-start justify-between gap-4 rounded-lg border border-white/[0.05] px-3 py-2.5">
+      <div>
+        <div className="text-[13px] text-ink-100">{title}</div>
+        <div className="mt-0.5 text-[12px] leading-relaxed text-ink-500">{desc}</div>
+      </div>
+      <div className="pt-0.5">
+        <Toggle checked={checked} onChange={onChange} label={title} />
+      </div>
+    </div>
+  );
+}
+
+function ToolsTab({ settings, update }) {
+  return (
+    <>
+      <Section
+        title="Permisos"
+        description="Cuándo deben pedir confirmación DeepSeek y Claude antes de actuar. También se cambia desde el selector junto a la caja de texto, donde además puedes permitirlo todo solo en una conversación."
+      >
+        <div className="space-y-1.5">
+          {APPROVAL_MODES.map((p) => (
+            <label
+              key={p.id}
+              className={`flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
+                settings.approvalMode === p.id ? 'border-white/[0.14] bg-white/[0.04]' : 'border-white/[0.05] hover:bg-white/[0.02]'
+              }`}
+            >
+              <input
+                type="radio"
+                name="approvalMode"
+                checked={settings.approvalMode === p.id}
+                onChange={() => update('approvalMode', p.id)}
+                className="mt-0.5 accent-[#4D6BFE]"
+              />
+              <span>
+                <span className={`block text-[13px] ${p.id === 'auto' ? 'text-amber-200' : 'text-ink-100'}`}>{p.label}</span>
+                <span className="block text-[12px] text-ink-500">{p.desc}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+        <p className="hint">Leer archivos, buscar y navegar por la web nunca pide confirmación. Los archivos borrados van a la Papelera salvo que el modelo pida un borrado definitivo.</p>
+      </Section>
+
+      <Section title="Herramientas disponibles" description="Archivos (leer, crear, editar, mover, copiar, borrar, buscar) están siempre disponibles en todo el equipo. Estas se pueden desactivar:">
+        <ToggleRow
+          title="Ejecutar comandos"
+          desc="PowerShell: Python, npm, git, compilar, tests, lanzar programas y procesos en segundo plano (servidores, juegos)."
+          checked={settings.toolCommands !== false}
+          onChange={(v) => update('toolCommands', v)}
+        />
+        <ToggleRow
+          title="Internet"
+          desc="Buscar en la web y leer páginas con la API de DeepSeek (requiere su API key; 0,00075 $ por búsqueda o lectura)."
+          checked={settings.toolWeb !== false}
+          onChange={(v) => update('toolWeb', v)}
+        />
+        <ToggleRow
+          title="Controlar el PC (Computer Use)"
+          desc="Ver la pantalla y usar ratón y teclado. Disponible con DeepSeek Flash y Claude (modelos con visión). Ctrl+Alt+Q lo detiene en cualquier momento."
+          checked={settings.toolComputer !== false}
+          onChange={(v) => update('toolComputer', v)}
+        />
+        <ToggleRow
+          title="Minimizar DualMind al controlar el PC"
+          desc="Quita la ventana de DualMind de en medio mientras el modelo usa la pantalla y la vuelve a mostrar al terminar o al pedir confirmación."
+          checked={settings.computerMinimize !== false}
+          onChange={(v) => update('computerMinimize', v)}
+        />
+      </Section>
+
+      <Section title="Sin límites" description="No hay límite de pasos por respuesta: el modelo trabaja hasta terminar o hasta que lo detengas. Cuando el contexto se llena, se libera automáticamente la parte más antigua para seguir trabajando." />
     </>
   );
 }
@@ -302,31 +381,7 @@ function ClaudeTab({ settings, update, status, checking, refreshStatus, toast })
             <label className="label">Modelo</label>
             <ModelSelect value={settings.claudeCliModel} options={CLAUDE_CLI_MODELS} onChange={(v) => update('claudeCliModel', v)} customPlaceholder="claude-…" />
           </div>
-          <div>
-            <label className="label">Permisos</label>
-            <div className="space-y-1.5">
-              {CLAUDE_PERMISSIONS.map((p) => (
-                <label
-                  key={p.id}
-                  className={`flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 transition-colors ${
-                    settings.claudePermissions === p.id ? 'border-white/[0.14] bg-white/[0.04]' : 'border-white/[0.05] hover:bg-white/[0.02]'
-                  }`}
-                >
-                  <input
-                    type="radio"
-                    name="claudePermissions"
-                    checked={settings.claudePermissions === p.id}
-                    onChange={() => update('claudePermissions', p.id)}
-                    className="mt-0.5 accent-[#D97757]"
-                  />
-                  <span>
-                    <span className={`block text-[13px] ${p.id === 'bypass' ? 'text-amber-200' : 'text-ink-100'}`}>{p.label}</span>
-                    <span className="block text-[12px] text-ink-500">{p.desc}</span>
-                  </span>
-                </label>
-              ))}
-            </div>
-          </div>
+          <p className="hint">Los permisos de Claude Code siguen el modo elegido en Herramientas (y el selector junto a la caja de texto).</p>
           <div>
             <label className="label">Ruta del ejecutable (opcional)</label>
             <div className="flex gap-2">
@@ -462,6 +517,7 @@ export function SettingsPanel({ open, initialTab = 'general', onClose, settings,
           {tab === 'claude' && (
             <ClaudeTab settings={settings} update={update} status={status} checking={checking} refreshStatus={refreshStatus} toast={toast} />
           )}
+          {tab === 'tools' && <ToolsTab settings={settings} update={update} />}
           {tab === 'about' && <AboutTab info={info} />}
         </div>
       </div>

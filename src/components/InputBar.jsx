@@ -5,7 +5,7 @@ import {
   CLAUDE_API_MODELS,
   CLAUDE_CLI_MODELS,
   CLAUDE_EFFORTS,
-  CLAUDE_PERMISSIONS,
+  APPROVAL_MODES,
   DEEPSEEK_MODELS,
   DEEPSEEK_THINKING,
   claudeRoute,
@@ -13,7 +13,7 @@ import {
   prettyModel,
 } from '../lib/models.js';
 import { MAX_ATTACHMENTS, prepareImage } from '../lib/images.js';
-import { IconArrowUp, IconCheck, IconChevronDown, IconPaperclip, IconSettings, IconStop, IconX } from '../lib/icons.jsx';
+import { IconArrowUp, IconCheck, IconChevronDown, IconHand, IconPaperclip, IconPencil, IconSettings, IconShield, IconStop, IconX, IconZap } from '../lib/icons.jsx';
 
 function modelChipLabel(provider, settings) {
   if (provider === 'deepseek') return prettyModel(settings.deepseekModel).replace(/^DeepSeek /, '') || 'DeepSeek';
@@ -83,10 +83,6 @@ function ModelMenu({ provider, settings, onSetting, onOpenSettings, close }) {
       {CLAUDE_CLI_MODELS.map((m) => (
         <ModelItem key={m.id || 'default'} {...m} selected={settings.claudeCliModel === m.id} onClick={() => pick('claudeCliModel', m.id)} />
       ))}
-      <SectionTitle>Permisos</SectionTitle>
-      {CLAUDE_PERMISSIONS.map((p) => (
-        <ModelItem key={p.id} label={p.label} desc={p.desc} selected={settings.claudePermissions === p.id} onClick={() => pick('claudePermissions', p.id)} />
-      ))}
       <Footer onOpenSettings={onOpenSettings} close={close} section="claude" />
     </>
   );
@@ -105,6 +101,62 @@ function Footer({ onOpenSettings, close, section }) {
         <IconSettings size={14} /> Más ajustes…
       </button>
     </div>
+  );
+}
+
+// Selector de permisos junto a la caja de texto: modo global y "permitir
+// siempre en este chat".
+function PermissionChip({ mode, allowAll, onMode, onAllowAll }) {
+  const current = APPROVAL_MODES.find((m) => m.id === mode) || APPROVAL_MODES[0];
+  const free = allowAll || mode === 'auto';
+  const Icon = allowAll ? IconHand : mode === 'auto' ? IconZap : mode === 'acceptEdits' ? IconPencil : IconShield;
+  return (
+    <Dropdown
+      side="top"
+      className="w-[330px]"
+      trigger={({ toggle, open }) => (
+        <button
+          onClick={toggle}
+          className={`flex h-8 max-w-[190px] items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] transition-colors ${
+            open ? 'bg-white/[0.08] text-ink-100' : free ? 'text-amber-300/90 hover:bg-amber-400/[0.08]' : 'text-ink-400 hover:bg-white/[0.05] hover:text-ink-200'
+          }`}
+          title="Permisos: cuándo pedir confirmación"
+        >
+          <Icon size={14} className="flex-shrink-0" />
+          <span className="truncate">{allowAll ? 'Permitido en este chat' : current.short}</span>
+          <IconChevronDown size={13} className="flex-shrink-0" />
+        </button>
+      )}
+    >
+      {({ close }) => (
+        <>
+          <SectionTitle>Permisos (todas las conversaciones)</SectionTitle>
+          {APPROVAL_MODES.map((m) => (
+            <ModelItem
+              key={m.id}
+              label={m.label}
+              desc={m.desc}
+              selected={mode === m.id}
+              onClick={() => {
+                onMode(m.id);
+                close();
+              }}
+            />
+          ))}
+          <div className="mt-1 border-t border-white/[0.06] pt-1">
+            <ModelItem
+              label="Permitir siempre en este chat"
+              desc={allowAll ? 'Activo: no se pide confirmación en esta conversación. Pulsa para volver a preguntar.' : 'No pedir confirmación en esta conversación, sea cual sea el modo.'}
+              selected={allowAll}
+              onClick={() => {
+                onAllowAll(!allowAll);
+                close();
+              }}
+            />
+          </div>
+        </>
+      )}
+    </Dropdown>
   );
 }
 
@@ -129,7 +181,7 @@ function ContextRing({ usage }) {
 }
 
 export const InputBar = forwardRef(function InputBar(
-  { provider, onProviderChange, settings, onSetting, streaming, disabled, onSend, onStop, usage, onOpenSettings, onError },
+  { provider, onProviderChange, settings, onSetting, streaming, disabled, onSend, onStop, usage, onOpenSettings, onError, allowAll, onAllowAllChange },
   ref
 ) {
   const [text, setText] = useState('');
@@ -305,6 +357,13 @@ export const InputBar = forwardRef(function InputBar(
             )}
           </Dropdown>
 
+          <PermissionChip
+            mode={settings.approvalMode}
+            allowAll={!!allowAll}
+            onMode={(v) => onSetting('approvalMode', v)}
+            onAllowAll={(v) => onAllowAllChange?.(v)}
+          />
+
           <div className="ml-auto flex items-center gap-1">
             <ContextRing usage={usage} />
             {streaming ? (
@@ -336,7 +395,9 @@ export const InputBar = forwardRef(function InputBar(
         )}
       </div>
       <div className="mt-2 text-center text-[11px] text-ink-600">
-        Los modelos pueden equivocarse. Revisa los cambios antes de aprobarlos.
+        {allowAll || settings.approvalMode === 'auto'
+          ? 'Sin confirmaciones: los modelos actúan directamente en tu PC. Detén con Esc o Ctrl+Alt+Q.'
+          : 'Los modelos pueden equivocarse. Revisa los cambios antes de aprobarlos.'}
       </div>
     </div>
   );

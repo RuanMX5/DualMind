@@ -2,7 +2,7 @@
 // conversaciones viven en archivos separados (ver conversations.js).
 const Store = require('electron-store');
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 const DEFAULTS = {
   // ----- DeepSeek -----
@@ -18,14 +18,20 @@ const DEFAULTS = {
   claudeCliPath: '',
   // Alias de modelo para el CLI ('' = el configurado en Claude Code).
   claudeCliModel: '',
-  // ask = pedir confirmación para editar archivos y ejecutar comandos
-  // acceptEdits = aceptar ediciones, preguntar comandos
-  // bypass = sin confirmaciones (peligroso)
-  claudePermissions: 'ask',
   anthropicApiKey: '',
   claudeApiModel: 'claude-opus-5-5',
   // low | medium | high | xhigh | max
   claudeEffort: 'high',
+
+  // ----- Permisos y herramientas (DeepSeek, Claude API y Claude Code) -----
+  // ask = preguntar antes de cada acción con efectos
+  // acceptEdits = cambios de archivos sin preguntar; comandos y control del PC preguntan
+  // auto = permitir todo sin preguntar
+  approvalMode: 'ask',
+  toolCommands: true, // ejecutar comandos (PowerShell)
+  toolWeb: true, // buscar en internet y leer páginas
+  toolComputer: true, // ver la pantalla y controlar ratón y teclado
+  computerMinimize: true, // minimizar DualMind mientras controla el PC
 
   // ----- App -----
   defaultModel: 'deepseek',
@@ -36,6 +42,7 @@ const DEFAULTS = {
 // Validadores por clave: solo estas claves se pueden escribir desde el renderer.
 const oneOf = (...values) => (v) => values.includes(v);
 const isString = (v) => typeof v === 'string' && v.length < 4096;
+const isBool = (v) => typeof v === 'boolean';
 const VALIDATORS = {
   deepseekApiKey: isString,
   deepseekModel: (v) => isString(v) && v.trim().length > 0,
@@ -43,10 +50,14 @@ const VALIDATORS = {
   claudeMode: oneOf('auto', 'cli', 'api'),
   claudeCliPath: isString,
   claudeCliModel: isString,
-  claudePermissions: oneOf('ask', 'acceptEdits', 'bypass'),
   anthropicApiKey: isString,
   claudeApiModel: (v) => isString(v) && v.trim().length > 0,
   claudeEffort: oneOf('low', 'medium', 'high', 'xhigh', 'max'),
+  approvalMode: oneOf('ask', 'acceptEdits', 'auto'),
+  toolCommands: isBool,
+  toolWeb: isBool,
+  toolComputer: isBool,
+  computerMinimize: isBool,
   defaultModel: oneOf('deepseek', 'claude'),
   lastProjectFolder: isString,
   currentConversationId: (v) => v === null || isString(v),
@@ -55,10 +66,7 @@ const VALIDATORS = {
 const store = new Store({ defaults: DEFAULTS });
 
 // ===== Migraciones de configuración =====
-function migrate() {
-  const version = store.get('schemaVersion') || 1;
-  if (version >= SCHEMA_VERSION) return;
-
+function migrateV2() {
   // DeepSeek retiró deepseek-chat / deepseek-reasoner / deepseek-v4-flash:
   // el modelo vigente de la familia Flash es `deepseek-flash`.
   const dsModel = store.get('deepseekModel');
@@ -73,7 +81,20 @@ function migrate() {
 
   // Clave obsoleta de una versión anterior.
   if (store.has('currentConversation')) store.delete('currentConversation');
+}
 
+// Los permisos que antes eran solo de Claude Code pasan a ser un modo global.
+function migrateV3() {
+  const old = store.get('claudePermissions');
+  if (old) store.set('approvalMode', old === 'bypass' ? 'auto' : old === 'acceptEdits' ? 'acceptEdits' : 'ask');
+  if (store.has('claudePermissions')) store.delete('claudePermissions');
+}
+
+function migrate() {
+  const version = store.get('schemaVersion') || 1;
+  if (version >= SCHEMA_VERSION) return;
+  if (version < 2) migrateV2();
+  if (version < 3) migrateV3();
   store.set('schemaVersion', SCHEMA_VERSION);
 }
 migrate();
@@ -84,11 +105,20 @@ function getAll() {
   return result;
 }
 
+const listeners = new Set();
+
 function setSetting(key, value) {
   const validate = VALIDATORS[key];
   if (!validate) throw new Error(`Ajuste desconocido: ${key}`);
   if (!validate(value)) throw new Error(`Valor inválido para ${key}`);
   store.set(key, typeof value === 'string' ? value.trim() : value);
+  for (const fn of listeners) {
+    try {
+      fn(key, store.get(key));
+    } catch (err) {
+      console.error('[store] listener:', err);
+    }
+  }
   return getAll();
 }
 
@@ -97,4 +127,9 @@ module.exports = {
   get: (key) => store.get(key),
   getAll,
   setSetting,
+  // Avisa cuando cambia un ajuste (p. ej. el modo de aprobación a mitad de una respuesta).
+  onChange: (fn) => {
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  },
 };

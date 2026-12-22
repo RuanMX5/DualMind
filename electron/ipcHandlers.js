@@ -9,10 +9,14 @@ const { sendToDeepSeek, testDeepSeek } = require('./providers/deepseek');
 const { sendToClaudeAPI, testAnthropic } = require('./providers/anthropic');
 const claudeCli = require('./providers/claudeCli');
 const { AppError, isAbort } = require('./providers/errors');
+const { CONTINUE_NOTE } = require('./providers/turns');
+const transcripts = require('./transcripts');
+const computer = require('./computer');
+const shellRunner = require('./shell');
 
-// requestId -> { controller, autoApprove }
+// requestId -> { controller, provider, conversationId, allowAll, window }
 const activeRequests = new Map();
-// approvalId -> { resolve, requestId, webContents }
+// approvalId -> { resolve, requestId, webContents, kind }
 const pendingApprovals = new Map();
 
 const EXEC_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.com', '.ps1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.msi', '.msp', '.scr', '.lnk', '.hta', '.cpl', '.reg', '.jar', '.psm1']);
@@ -32,16 +36,53 @@ function validFolder(folder) {
   }
 }
 
+// ¿Hay que preguntar al usuario? Modos:
+// - ask: se pregunta antes de cualquier cambio (archivos, comandos, PC).
+// - acceptEdits: crear/editar/mover/copiar archivos sin preguntar; el resto se pregunta.
+// - auto: nunca se pregunta.
+// "Permitir siempre en este chat" (allowAll) equivale a auto en esa conversación.
+function needsApproval(kind, mode, allowAll) {
+  if (allowAll || mode === 'auto') return false;
+  if (mode === 'acceptEdits') return kind !== 'edit';
+  return true;
+}
+
 function makeApprover(webContents, requestId) {
   return (details) =>
     new Promise((resolve) => {
       const entry = activeRequests.get(requestId);
       if (!entry || entry.controller.signal.aborted || webContents.isDestroyed()) return resolve(false);
-      if (entry.autoApprove) return resolve(true);
+      const kind = details.kind || 'other';
+      if (!needsApproval(kind, store.get('approvalMode'), entry.allowAll)) return resolve(true);
       const id = `ap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-      pendingApprovals.set(id, { resolve, requestId, webContents });
-      webContents.send('approval:request', { id, requestId, provider: entry.provider, ...details });
+      pendingApprovals.set(id, { resolve, requestId, webContents, kind });
+      // Si DualMind estaba minimizado (control del PC) se muestra para preguntar.
+      computer.revealForApproval(requestId);
+      const win = BrowserWindow.fromWebContents(webContents);
+      if (win && !win.isDestroyed() && !win.isFocused()) win.flashFrame(true);
+      webContents.send('approval:request', { id, requestId, provider: entry.provider, conversationId: entry.conversationId, ...details, kind });
     });
+}
+
+// Resuelve como aprobadas las peticiones pendientes que ya no necesitan
+// confirmación (cambio de modo o "permitir siempre en este chat").
+function releaseApprovals() {
+  const mode = store.get('approvalMode');
+  for (const [id, pending] of pendingApprovals) {
+    const req = activeRequests.get(pending.requestId);
+    if (!req || needsApproval(pending.kind, mode, req.allowAll)) continue;
+    pendingApprovals.delete(id);
+    pending.resolve(true);
+    if (!pending.webContents.isDestroyed()) pending.webContents.send('approval:cancel', { id });
+  }
+}
+
+function setAllowAll(conversationId, value) {
+  if (!conversationId) return;
+  for (const req of activeRequests.values()) {
+    if (req.conversationId === conversationId) req.allowAll = !!value;
+  }
+  if (value) releaseApprovals();
 }
 
 function cancelApprovals(requestId) {
@@ -54,7 +95,8 @@ function cancelApprovals(requestId) {
 }
 
 // Ejecuta un turno con el proveedor elegido. Emite eventos vía onEvent.
-async function runTurn({ provider, messages, projectFolder, resume, onEvent, signal, requestApproval, tools = true, persistSession = true }) {
+// extra: { transcript, onTranscript, requestId, window, abortRequest, allowAll }
+async function runTurn({ provider, messages, projectFolder, resume, onEvent, signal, requestApproval, tools = true, persistSession = true, ...extra }) {
   const settings = store.getAll();
   if (provider === 'deepseek') {
     return sendToDeepSeek({
@@ -67,6 +109,8 @@ async function runTurn({ provider, messages, projectFolder, resume, onEvent, sig
       signal,
       requestApproval,
       tools,
+      settings,
+      ...extra,
     });
   }
   if (provider !== 'claude') throw new AppError(`Proveedor desconocido: ${provider}`);
@@ -82,15 +126,20 @@ async function runTurn({ provider, messages, projectFolder, resume, onEvent, sig
       signal,
       requestApproval,
       tools,
+      settings,
+      deepseekKey: settings.deepseekApiKey,
+      ...extra,
     });
   }
 
   const cliOpts = {
-    messages,
+    // Continuar: la sesión de Claude Code ya tiene lo hecho; solo se le pide seguir.
+    messages: extra.continueTurn ? [...messages, { role: 'user', content: CONTINUE_NOTE }] : messages,
     projectFolder,
     resume,
     model: settings.claudeCliModel,
-    permissions: settings.claudePermissions,
+    // "Permitir siempre en este chat" se traduce en no preguntar.
+    approvalMode: extra.allowAll ? 'auto' : settings.approvalMode,
     customPath: settings.claudeCliPath,
     onEvent,
     signal,
@@ -122,7 +171,7 @@ function toMarkdown(conv) {
       for (const b of m.blocks || []) {
         if (b.type === 'text' && b.text) lines.push(b.text, '');
         else if (b.type === 'tool_use') {
-          const target = b.input?.file_path || b.input?.relative_path || b.input?.command || '';
+          const target = b.input?.path || b.input?.file_path || b.input?.source || b.input?.command || b.input?.pattern || b.input?.query || b.input?.url || b.input?.action || '';
           lines.push(`> 🔧 \`${b.toolName}\` ${target ? `\`${target}\`` : ''}`, '');
         }
       }
@@ -139,6 +188,10 @@ function registerIpcHandlers() {
     const all = store.setSetting(key, value);
     if (key === 'claudeCliPath') claudeCli.resetCache();
     return all;
+  });
+  // Al cambiar el modo de aprobación se liberan las peticiones que ya no lo necesitan.
+  store.onChange((key) => {
+    if (key === 'approvalMode') releaseApprovals();
   });
 
   // ===== Estado de proveedores =====
@@ -186,14 +239,22 @@ function registerIpcHandlers() {
   ipcMain.handle('folder:exists', (_e, folder) => !!validFolder(folder));
 
   // ===== Chat =====
-  // payload: { requestId, provider, messages, projectFolder, resume }
-  ipcMain.handle('chat:send', (event, payload) => {
+  // payload: { requestId, provider, messages, projectFolder, resume,
+  //            conversationId, assistantId, allowAll, continueTurn }
+  ipcMain.handle('chat:send', async (event, payload) => {
     const webContents = event.sender;
     const { requestId, provider, messages } = payload || {};
     if (!requestId || !Array.isArray(messages)) throw new Error('Petición inválida');
+    const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId : null;
+    const assistantId = typeof payload.assistantId === 'string' ? payload.assistantId : null;
+    const win = BrowserWindow.fromWebContents(webContents);
 
     const controller = new AbortController();
-    activeRequests.set(requestId, { controller, autoApprove: false, provider });
+    activeRequests.set(requestId, { controller, provider, conversationId, allowAll: !!payload.allowAll, window: win });
+    const abortRequest = () => {
+      cancelApprovals(requestId);
+      controller.abort();
+    };
     const onEvent = (data) => {
       if (!webContents.isDestroyed()) webContents.send('chat:event', { requestId, ...data });
     };
@@ -210,6 +271,18 @@ function registerIpcHandlers() {
       if (!resume.cwd || path.resolve(resume.cwd).toLowerCase() !== cwd) resume = null;
     }
 
+    // Transcripción exacta de los turnos anteriores (memoria de herramientas).
+    let transcript = null;
+    if (conversationId) {
+      try {
+        transcript = await transcripts.load(conversationId);
+      } catch (err) {
+        console.error('[transcripts] load:', err);
+      }
+    }
+    const keepIds = messages.filter((m) => m && m.role === 'assistant' && m.id).map((m) => m.id);
+    const onTranscript = conversationId && assistantId ? (entry, checkpoint) => transcripts.saveTurn(conversationId, assistantId, entry, keepIds, checkpoint) : null;
+
     runTurn({
       provider,
       messages,
@@ -218,6 +291,13 @@ function registerIpcHandlers() {
       onEvent,
       signal: controller.signal,
       requestApproval: makeApprover(webContents, requestId),
+      transcript,
+      onTranscript,
+      requestId,
+      window: win,
+      abortRequest,
+      allowAll: !!payload.allowAll,
+      continueTurn: !!payload.continueTurn,
     })
       .catch((err) => {
         if (isAbort(err, controller.signal)) onEvent({ type: 'stopped' });
@@ -228,11 +308,17 @@ function registerIpcHandlers() {
       })
       .finally(() => {
         cancelApprovals(requestId);
+        computer.end(requestId);
         activeRequests.delete(requestId);
         onEvent({ type: 'done' });
       });
 
     return { ok: true };
+  });
+
+  ipcMain.handle('chat:setAllowAll', (_e, conversationId, value) => {
+    setAllowAll(conversationId, value);
+    return true;
   });
 
   ipcMain.handle('chat:stop', (_e, requestId) => {
@@ -274,18 +360,17 @@ function registerIpcHandlers() {
     if (!entry) return false;
     pendingApprovals.delete(id);
     const approved = !!decision?.approved;
-    if (approved && decision?.approveAll) {
+    entry.resolve(approved);
+    // "Permitir siempre en este chat": el resto de acciones de esta
+    // conversación (también las que ya esperaban) se aprueban solas.
+    if (approved && decision?.always) {
       const req = activeRequests.get(entry.requestId);
-      if (req) req.autoApprove = true;
-      // Aprueba también las que ya estuvieran en cola para esta respuesta.
-      for (const [otherId, other] of pendingApprovals) {
-        if (other.requestId !== entry.requestId) continue;
-        pendingApprovals.delete(otherId);
-        other.resolve(true);
-        if (!other.webContents.isDestroyed()) other.webContents.send('approval:cancel', { id: otherId });
+      if (req?.conversationId) setAllowAll(req.conversationId, true);
+      else if (req) {
+        req.allowAll = true;
+        releaseApprovals();
       }
     }
-    entry.resolve(approved);
     return true;
   });
 
@@ -314,7 +399,15 @@ function registerIpcHandlers() {
   ipcMain.handle('conversations:list', () => conversations.list());
   ipcMain.handle('conversations:get', (_e, id) => conversations.get(id));
   ipcMain.handle('conversations:save', (_e, conv) => conversations.save(conv));
-  ipcMain.handle('conversations:delete', (_e, id) => conversations.remove(id));
+  ipcMain.handle('conversations:delete', async (_e, id) => {
+    const res = await conversations.remove(id);
+    try {
+      await transcripts.remove(id);
+    } catch (err) {
+      console.error('[transcripts] remove:', err);
+    }
+    return res;
+  });
   ipcMain.handle('conversations:export', async (event, id) => {
     const conv = await conversations.get(id);
     if (!conv) return { ok: false, error: 'No existe la conversación.' };
@@ -343,7 +436,23 @@ function abortAll() {
   for (const [requestId, entry] of activeRequests) {
     cancelApprovals(requestId);
     entry.controller.abort();
+    computer.end(requestId);
   }
 }
 
-module.exports = { registerIpcHandlers, abortAll };
+// Al salir: además se detienen los procesos en segundo plano y el control del PC.
+function shutdownAll() {
+  abortAll();
+  try {
+    shellRunner.killAll();
+  } catch (err) {
+    console.error('[shell] killAll:', err);
+  }
+  try {
+    computer.shutdown();
+  } catch (err) {
+    console.error('[computer] shutdown:', err);
+  }
+}
+
+module.exports = { registerIpcHandlers, abortAll, shutdownAll };

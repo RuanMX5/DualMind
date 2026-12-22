@@ -40,10 +40,11 @@ export const CLAUDE_EFFORTS = [
   { id: 'max', label: 'Máximo' },
 ];
 
-export const CLAUDE_PERMISSIONS = [
-  { id: 'ask', label: 'Preguntar siempre', desc: 'Pide confirmación para editar archivos y ejecutar comandos.' },
-  { id: 'acceptEdits', label: 'Aceptar ediciones', desc: 'Edita archivos sin preguntar; pide confirmación para comandos.' },
-  { id: 'bypass', label: 'Sin confirmaciones', desc: 'Claude puede hacer cualquier cosa sin preguntar. Úsalo con cuidado.' },
+// Modo de aprobación (DeepSeek, Claude API y Claude Code).
+export const APPROVAL_MODES = [
+  { id: 'ask', label: 'Preguntar antes de actuar', short: 'Preguntar', desc: 'Pide confirmación para cambiar archivos, ejecutar comandos y controlar el PC.' },
+  { id: 'acceptEdits', label: 'Aceptar ediciones', short: 'Aceptar ediciones', desc: 'Crea y edita archivos sin preguntar; confirma comandos, borrados y control del PC.' },
+  { id: 'auto', label: 'Sin preguntar nada', short: 'Sin preguntar', desc: 'Hace todo sin pedir confirmación. Puedes detenerlo con Esc, el botón de parar o Ctrl+Alt+Q.' },
 ];
 
 export function claudeRoute(settings) {
@@ -81,6 +82,7 @@ export function formatTokens(n) {
 
 export function formatCost(n) {
   if (n === undefined || n === null) return null;
-  if (n < 0.01) return '<$0.01';
-  return '$' + n.toFixed(n < 1 ? 3 : 2);
+  if (n === 0) return '$0';
+  if (n < 0.0001) return '<$0.0001';
+  return '$' + n.toFixed(n < 1 ? 4 : 2);
 }
